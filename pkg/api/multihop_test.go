@@ -126,3 +126,33 @@ func TestShortestPathsRequestAndDecode(t *testing.T) {
 		t.Fatalf("unexpected body fields: %v", gotBody)
 	}
 }
+
+func TestDecodeAreaNodesPrefersFewerHopsWhenClose(t *testing.T) {
+	areas := `[{"area":"sg","nodes":[` +
+		`{"id":4,"publicip":"4.4.4.4","delay":30.0,"path":[{"ip":"4.4.4.4","tcp_port":[1]},{"ip":"10.0.0.1","tcp_port":[1]},{"ip":"10.0.0.2","tcp_port":[1]},{"ip":"10.0.0.3","tcp_port":[1]}]},` +
+		`{"id":1,"publicip":"1.1.1.1","delay":31.0,"path":[{"ip":"1.1.1.1","tcp_port":[1]}]}]}]`
+	nodes, err := decodeAreaNodes(EncryptSDK([]byte(areas)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || nodes[0].ID != 1 {
+		t.Fatalf("expected 1-hop 31.0ms to beat 4-hop 30.0ms, got order: %+v", nodes)
+	}
+}
+
+func TestScoreHopSamplesPenalizesJitterAndLoss(t *testing.T) {
+	stable, ok := scoreHopSamples([]float64{10, 10.2, 9.8, 10, 10.1, 9.9}, 6)
+	if !ok {
+		t.Fatal("stable node should pass")
+	}
+	jittery, ok := scoreHopSamples([]float64{10, 10, 10, 10, 90, 110}, 6)
+	if !ok {
+		t.Fatal("jittery node with 0% loss should pass with penalty")
+	}
+	if jittery <= stable+20 {
+		t.Fatalf("expected jittery score (%.1f) >> stable score (%.1f)", jittery, stable)
+	}
+	if _, ok := scoreHopSamples([]float64{10, 10, 10}, 6); ok {
+		t.Fatal("50% packet loss should be disqualified")
+	}
+}

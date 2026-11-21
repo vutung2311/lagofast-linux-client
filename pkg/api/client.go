@@ -478,7 +478,7 @@ func PingNode(ip string, port int, timeout time.Duration) (time.Duration, error)
 	if port <= 0 {
 		port = 9993
 	}
-	addr := fmt.Sprintf("%s:%d", ip, port)
+	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
 	conn, err := net.DialTimeout("udp", addr, timeout)
 	if err != nil {
 		return 0, err

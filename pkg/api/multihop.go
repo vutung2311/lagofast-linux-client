@@ -176,6 +176,18 @@ func (c *Client) GetShortestPaths(gameID, zoneID int, delays []HopDelay) (main, 
 	return main, replicas, nil
 }
 
+// hopPenaltyMs penalizes longer overlay chains so a 4-hop path only beats a
+// 1-hop path when it is meaningfully faster, rather than on sub-ms noise.
+const hopPenaltyMs = 1.5
+
+func effectivePathDelay(n MultiHopNode) float64 {
+	extraHops := len(n.Path) - 1
+	if extraHops < 0 {
+		extraHops = 0
+	}
+	return n.Delay + hopPenaltyMs*float64(extraHops)
+}
+
 func decodeAreaNodes(enc string) ([]MultiHopNode, error) {
 	if enc == "" {
 		return nil, errors.New("empty")
@@ -192,7 +204,9 @@ func decodeAreaNodes(enc string) ([]MultiHopNode, error) {
 	for _, a := range areas {
 		nodes = append(nodes, a.Nodes...)
 	}
-	sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].Delay < nodes[j].Delay })
+	sort.SliceStable(nodes, func(i, j int) bool {
+		return effectivePathDelay(nodes[i]) < effectivePathDelay(nodes[j])
+	})
 	return nodes, nil
 }
 
@@ -298,7 +312,7 @@ func (c *Client) PlanMultiHop(gameID, zoneID int) (*MultiHopPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	delays := MeasureHopDelays(cands, 3, time.Second, 40)
+	delays := MeasureHopDelaysStable(cands, 30, 500*time.Millisecond, 80)
 	if len(delays) == 0 {
 		return nil, fmt.Errorf("none of %d hop candidates answered ICMP", len(cands))
 	}

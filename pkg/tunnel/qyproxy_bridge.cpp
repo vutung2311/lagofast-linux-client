@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <net/if.h>
 #include <libgen.h>
 
@@ -79,22 +81,37 @@ static void my_event_cb(void* self, void* event) {
     std::cout << "[QYPROXY] Native event callback received" << std::endl;
 }
 
+static std::mutex g_bind_mu;
 static std::string g_bind_interface = "wlan0";
 
 void qyproxy_set_bind_interface(const char* iface) {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(g_bind_mu);
     if (iface && iface[0]) {
         g_bind_interface = iface;
     }
 }
 
 static bool my_socket_protect(void* self, int fd, bool is_ipv6) {
-    if (fd >= 0 && !g_bind_interface.empty()) {
+    if (fd >= 0) {
         struct ifreq ifr;
         memset(&ifr, 0, sizeof(ifr));
-        strncpy(ifr.ifr_name, g_bind_interface.c_str(), IFNAMSIZ - 1);
+        {
+            std::lock_guard<std::mutex> lock(g_bind_mu);
+            if (g_bind_interface.empty()) {
+                return true;
+            }
+            strncpy(ifr.ifr_name, g_bind_interface.c_str(), IFNAMSIZ - 1);
+        }
         if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, (void*)&ifr, sizeof(ifr)) < 0) {
-            // Note if bind failed (e.g. if interface not found)
+            // Best-effort: /32 bypass routes still prevent routing loops.
+        }
+        // Prevent libproxy from running dctcp over public internet hops (which
+        // collapses cwnd without end-to-end ECN). TCP_NODELAY doubles as a cheap
+        // stream-socket check: on UDP sockets it returns ENOPROTOOPT and we skip.
+        int one = 1;
+        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
+            setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+            setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 4);
         }
     }
     return true;

@@ -7,10 +7,9 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strconv"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -51,8 +50,9 @@ const (
 )
 
 type PluginService struct {
+	mu    sync.Mutex
 	conn  *dbus.Conn
-	state uint32
+	state atomic.Uint32
 	// engineUsed is set once the QyProxy engine has been started; it cannot be
 	// started again in the same process.
 	engineUsed   atomic.Bool
@@ -80,9 +80,9 @@ func NewPluginService() (*PluginService, error) {
 
 	s := &PluginService{
 		conn:      conn,
-		state:     StateInit,
 		apiClient: api.NewClient(""),
 	}
+	s.state.Store(StateInit)
 
 	err = conn.Export(s, DBusObjectPath, DBusInterface)
 	if err != nil {
@@ -93,12 +93,31 @@ func NewPluginService() (*PluginService, error) {
 }
 
 func (s *PluginService) setState(state uint32) {
-	s.state = state
+	s.state.Store(state)
 	err1 := s.conn.Emit(DBusObjectPath, DBusInterface+".StateChanged", state)
 	err2 := s.conn.Emit(DBusObjectPath, DBusInterface+".StateChange", state)
 	if err1 != nil && err2 != nil {
 		log.Printf("[D-Bus] Error emitting StateChanged/StateChange(%d): %v / %v", state, err1, err2)
 	}
+}
+
+func (s *PluginService) cleanupResources() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupResourcesLocked()
+}
+
+func (s *PluginService) cleanupResourcesLocked() {
+	tunnel.DefaultEngine.Stop()
+	if s.tunDev != nil {
+		_ = s.tunDev.Close()
+		s.tunDev = nil
+	}
+	if s.routeCleanup != nil {
+		s.routeCleanup()
+		s.routeCleanup = nil
+	}
+	tunnel.RemoveActiveSubnets("")
 }
 
 func (s *PluginService) emitFailure(reason uint32) {
@@ -155,65 +174,11 @@ func (s *PluginService) ConnectInteractive(connection map[string]map[string]dbus
 }
 
 func setupBypassRoutes(nodeIP string, bypassCIDRs []string) (func(), error) {
-	out, err := exec.Command("ip", "route", "show", "default").Output()
-	if err != nil {
-		return func() {}, err
-	}
-	fields := strings.Fields(string(out))
-	var gw, dev string
-	for i := 0; i < len(fields)-1; i++ {
-		if fields[i] == "via" && gw == "" {
-			gw = fields[i+1]
-		}
-		if fields[i] == "dev" && dev == "" {
-			dev = fields[i+1]
-		}
-	}
-	if gw == "" || dev == "" {
-		return func() {}, fmt.Errorf("unable to determine default gateway")
-	}
-
-	tunnel.DefaultEngine.SetBindInterface(dev)
-
-	// One `ip -batch` process per phase instead of one fork/exec per route:
-	// a zone can have dozens of candidate nodes, and connect latency matters.
-	hosts := append([]string{nodeIP + "/32"}, bypassCIDRs...)
-	runIPBatch(routeBatch("replace", hosts, gw, dev))
-
-	cleanup := func() {
-		runIPBatch(routeBatch("del", hosts, gw, dev))
-	}
-	return cleanup, nil
+	return tunnel.SetupBypassRoutes(nodeIP, bypassCIDRs)
 }
 
-// routeBatch builds `ip -batch` lines (no leading "ip") for one route verb.
-// Entries are validated here because iproute2 aborts the entire batch on a
-// parse error (even with -force), so one malformed IP from the API would
-// otherwise silently skip every bypass route after it.
 func routeBatch(verb string, cidrs []string, gw, dev string) []string {
-	lines := make([]string, 0, len(cidrs))
-	for _, cidr := range cidrs {
-		if _, _, err := net.ParseCIDR(cidr); err != nil {
-			log.Printf("[NM-LagoFast] Skipping invalid bypass route %q: %v", cidr, err)
-			continue
-		}
-		lines = append(lines, fmt.Sprintf("route %s %s via %s dev %s", verb, cidr, gw, dev))
-	}
-	return lines
-}
-
-// runIPBatch executes all lines in a single `ip` process. -force keeps going
-// past individual failures (e.g. deleting a route that is already gone),
-// matching the previous best-effort per-route behavior.
-func runIPBatch(lines []string) {
-	if len(lines) == 0 {
-		return
-	}
-	cmd := exec.Command("ip", "-force", "-batch", "-")
-	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		log.Printf("[NM-LagoFast] ip -batch reported errors (%v): %s", err, strings.TrimSpace(string(out)))
-	}
+	return tunnel.RouteBatch(verb, cidrs, gw, dev)
 }
 
 // Connect is invoked by NetworkManager when initiating a VPN connection
@@ -430,10 +395,13 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 	tunDev, err := tunnel.OpenTun("lagofast0", tunnel.DefaultMTU)
 	if err != nil {
 		log.Printf("[NM-LagoFast] Failed to create TUN: %v", err)
+		s.cleanupResources()
 		s.emitFailure(ErrorDeviceFailed)
 		return dbus.NewError("org.freedesktop.NetworkManager.VPN.Error.DeviceFailed", []interface{}{err.Error()})
 	}
+	s.mu.Lock()
 	s.tunDev = tunDev
+	s.mu.Unlock()
 
 	groupIDStr := "320"
 	if s.activeNode != nil && s.activeNode.GroupID > 0 {
@@ -524,16 +492,14 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 	s.engineUsed.Store(true)
 	if err := tunnel.DefaultEngine.Init(""); err != nil {
 		log.Printf("[NM-LagoFast] Failed to initialize QyProxy engine: %v", err)
-		s.tunDev.Close()
-		s.tunDev = nil
+		s.cleanupResources()
 		s.emitFailure(ErrorServiceStartFailed)
 		return dbus.NewError("org.freedesktop.NetworkManager.VPN.Error.ServiceStartFailed", []interface{}{err.Error()})
 	}
 	log.Printf("[NM-LagoFast] Starting QyProxy tunnel engine on TUN fd %d...", int(tunDev.File.Fd()))
 	if err := tunnel.DefaultEngine.Start(string(cfgBytes), int(tunDev.File.Fd())); err != nil {
 		log.Printf("[NM-LagoFast] Failed to start QyProxy engine: %v", err)
-		s.tunDev.Close()
-		s.tunDev = nil
+		s.cleanupResources()
 		s.emitFailure(ErrorServiceStartFailed)
 		return dbus.NewError("org.freedesktop.NetworkManager.VPN.Error.ServiceStartFailed", []interface{}{err.Error()})
 	}
@@ -562,6 +528,7 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 	}
 	log.Printf("[NM-LagoFast] Dynamically resolved %d routing subnets from LagoFast REST API for Game ID %d, Zone ID %d", len(combinedCIDRs), gameID, zoneID)
 	nodeIPParsed := net.ParseIP(nodeIP)
+	var activeCIDRs []string
 	for _, cidr := range combinedCIDRs {
 		ip, ipnet, err := net.ParseCIDR(cidr)
 		if err != nil {
@@ -571,6 +538,7 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 			log.Printf("[NM-LagoFast] Excluding subnet %s containing relay node %s to avoid routing loop", cidr, nodeIP)
 			continue
 		}
+		activeCIDRs = append(activeCIDRs, cidr)
 		ones, _ := ipnet.Mask.Size()
 		routesList = append(routesList, []uint32{
 			ipToUint32(ip),
@@ -578,6 +546,9 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 			0, // Direct on-link route via tunDev without next-hop gateway
 			uint32(50),
 		})
+	}
+	if err := tunnel.WriteActiveSubnets("", activeCIDRs); err != nil {
+		log.Printf("[NM-LagoFast] Warning writing active subnets file: %v", err)
 	}
 
 	ip4Config := map[string]dbus.Variant{
@@ -604,6 +575,7 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 	}
 	if err1 != nil && err2 != nil {
 		log.Printf("[NM-LagoFast] Error: failed to emit Ip4Config to NetworkManager: %v / %v", err1, err2)
+		s.cleanupResources()
 		s.emitFailure(ErrorConfigFailed)
 		return dbus.NewError("org.freedesktop.NetworkManager.VPN.Error.ConfigFailed", []interface{}{fmt.Sprintf("failed to emit Ip4Config to NetworkManager: %v", err1)})
 	}
@@ -615,20 +587,15 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 
 // Disconnect is invoked by NetworkManager to terminate the connection
 func (s *PluginService) Disconnect() *dbus.Error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Load() == StateStopped {
+		return nil
+	}
 	log.Printf("[NM-LagoFast] Received Disconnect request")
 	s.setState(StateStopping)
 
-	tunnel.DefaultEngine.Stop()
-
-	if s.tunDev != nil {
-		s.tunDev.Close()
-		s.tunDev = nil
-	}
-
-	if s.routeCleanup != nil {
-		s.routeCleanup()
-		s.routeCleanup = nil
-	}
+	s.cleanupResourcesLocked()
 
 	s.setState(StateStopped)
 	log.Printf("[NM-LagoFast] Disconnected cleanly")

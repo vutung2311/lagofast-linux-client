@@ -217,6 +217,7 @@ func main() {
 		zoneIDFlag := connCmd.Int("z", 0, "Zone ID (optional)")
 		nodeIP := connCmd.String("n", "", "Optional custom node IP")
 		tunName := connCmd.String("i", "lagofast0", "TUN interface name")
+		multiHop := connCmd.Bool("multihop", true, "Enable multi-hop dual links")
 		connCmd.Parse(os.Args[2:])
 
 		if *gameID == 0 {
@@ -234,7 +235,40 @@ func main() {
 			zoneID = 45983 // Singapore zone
 		}
 
+		// Overlap API metadata, game routing subnets, and multi-hop planning with the relay benchmark.
+		type acctResult struct {
+			detail *model.AcctDetailAllResponse
+			err    error
+		}
+		type subnetResult struct {
+			cidrs []string
+			err   error
+		}
+		acctCh := make(chan acctResult, 1)
+		subnetCh := make(chan subnetResult, 1)
+		mhCh := make(chan *api.MultiHopPlan, 1)
+		go func() {
+			d, err := client.GetAcctDetailAll(*gameID, zoneID)
+			acctCh <- acctResult{d, err}
+		}()
+		go func() {
+			c, err := client.GetGameRoutingSubnets(*gameID, zoneID)
+			subnetCh <- subnetResult{c, err}
+		}()
+		if *multiHop && zoneID > 0 {
+			go func() {
+				plan, err := client.PlanMultiHop(*gameID, zoneID)
+				if err != nil {
+					fmt.Printf("Multi-hop unavailable, using single relay: %v\n", err)
+				}
+				mhCh <- plan
+			}()
+		} else {
+			mhCh <- nil
+		}
+
 		nodePort := 9993
+		groupIDStr := "320"
 		if *nodeIP == "" {
 			var bestNode *model.NodeItem
 			var rtt time.Duration
@@ -257,6 +291,9 @@ func main() {
 			} else {
 				*nodeIP = bestNode.NodeIP
 				nodePort = bestNode.Port
+				if bestNode.GroupID > 0 {
+					groupIDStr = fmt.Sprintf("%d", bestNode.GroupID)
+				}
 				fmt.Printf("Selected optimal node: %s (%s:%d) [RTT: %v]\n", bestNode.NodeName, bestNode.NodeIP, bestNode.Port, rtt)
 			}
 		} else {
@@ -267,12 +304,46 @@ func main() {
 			*nodeIP = "43.153.212.197"
 		}
 
+		var bypassCIDRs []string
+		if candidateNodes, err := client.GetGameNodesForZone(*gameID, zoneID); err == nil {
+			for _, cn := range candidateNodes {
+				if cn.NodeIP != "" && cn.NodeIP != *nodeIP {
+					bypassCIDRs = append(bypassCIDRs, cn.NodeIP+"/32")
+				}
+			}
+		}
+		var mhPlan *api.MultiHopPlan
+		select {
+		case mhPlan = <-mhCh:
+		case <-time.After(15 * time.Second):
+			fmt.Println("Multi-hop planning timed out, using single relay")
+		}
+		if mhPlan != nil {
+			for i, n := range mhPlan.Chosen {
+				fmt.Printf("Multi-hop link %d: entry %s, %d hops, %s -> %s, est. %.1f ms\n",
+					i+1, n.PublicIP, len(n.Path), n.LinkStart, n.LinkEnd, n.Delay)
+			}
+			for _, ip := range mhPlan.BypassIPs {
+				if ip != *nodeIP {
+					bypassCIDRs = append(bypassCIDRs, ip+"/32")
+				}
+			}
+		}
+
+		cleanupBypass, routeErr := tunnel.SetupBypassRoutes(*nodeIP, bypassCIDRs)
+		if routeErr != nil {
+			fmt.Printf("Warning setting bypass routes: %v\n", routeErr)
+		} else {
+			defer cleanupBypass()
+		}
+
 		fmt.Printf("Fetching acceleration credentials for Game ID %d, Zone ID %d...\n", *gameID, zoneID)
 		accountName := session.Account
 		plainPwd := "tposwy"
 		zoneFlag := "sg"
 
-		acctDetail, detailErr := client.GetAcctDetailAll(*gameID, zoneID)
+		acctRes := <-acctCh
+		acctDetail, detailErr := acctRes.detail, acctRes.err
 		if detailErr != nil {
 			fmt.Printf("Warning: GetAcctDetailAll failed (%v), using default credentials\n", detailErr)
 		} else {
@@ -298,6 +369,22 @@ func main() {
 		}
 		defer dev.Close()
 
+		gameConfig := map[string]interface{}{
+			"confuse":            7,
+			"enableProxyModeDNS": false,
+			"enableUdpTunnel":    true,
+			"nat_open":           false,
+		}
+		if acctDetail != nil && acctDetail.CustomConfig != nil {
+			if gc, ok := acctDetail.CustomConfig["qyproxy_game_config"].(map[string]interface{}); ok {
+				for k, v := range gc {
+					gameConfig[k] = v
+				}
+				gameConfig["enableProxyModeDNS"] = false
+			}
+		}
+		gameConfig["log_level"] = tunnel.NativeLogLevel()
+
 		tunnelConfig := map[string]interface{}{
 			"server": map[string]interface{}{
 				"address": *nodeIP,
@@ -305,7 +392,7 @@ func main() {
 			},
 			"client": map[string]interface{}{
 				"protocol":    "UDP",
-				"group_id":    "320",
+				"group_id":    groupIDStr,
 				"login_token": session.Token,
 				"username":    accountName,
 				"password":    plainPwd,
@@ -348,14 +435,11 @@ func main() {
 				"qyproxy_config": map[string]interface{}{
 					"game_area": zoneFlag,
 				},
-				"qyproxy_game_config": map[string]interface{}{
-					"confuse":            7,
-					"enableProxyModeDNS": false,
-					"enableUdpTunnel":    true,
-					"log_level":          tunnel.NativeLogLevel(),
-					"nat_open":           false,
-				},
+				"qyproxy_game_config": gameConfig,
 			},
+		}
+		if mhPlan != nil && len(mhPlan.Links) > 0 {
+			tunnelConfig["multiLink"] = mhPlan.Links
 		}
 
 		cfgBytes, _ := json.Marshal(tunnelConfig)
@@ -375,6 +459,18 @@ func main() {
 		mask := net.CIDRMask(24, 32)
 		if err := dev.SetIP(localIP, mask); err != nil {
 			fmt.Printf("Warning: failed to configure IP on %s: %v\n", dev.Name, err)
+		}
+
+		subnetRes := <-subnetCh
+		if subnetRes.err != nil {
+			fmt.Printf("Warning: dynamic routing subnets lookup failed: %v\n", subnetRes.err)
+		} else if len(subnetRes.cidrs) > 0 {
+			activeCIDRs, cleanupTunRoutes := tunnel.SetupTunRoutes(dev.Name, *nodeIP, subnetRes.cidrs)
+			defer cleanupTunRoutes()
+			if err := tunnel.WriteActiveSubnets("", activeCIDRs); err == nil {
+				defer tunnel.RemoveActiveSubnets("")
+			}
+			fmt.Printf("Configured %d dynamic game routing subnets on %s.\n", len(activeCIDRs), dev.Name)
 		}
 
 		fmt.Printf("✓ QyProxy tunnel active on %s (IP: 10.10.10.2/24)\n", dev.Name)
