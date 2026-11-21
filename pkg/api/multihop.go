@@ -326,6 +326,13 @@ func (c *Client) PlanMultiHop(gameID, zoneID int) (*MultiHopPlan, error) {
 		if err != nil {
 			continue
 		}
+		// Mirror QyUnifiedProcessStrategy: the second (replica) multiLink entry
+		// is marked "network": "backup". Without it, libproxy treats both links
+		// as simultaneous primaries and races every TCP flow across both,
+		// triggering "hop tunnel tcp async send message failed, share session is released".
+		if len(plan.Links) > 0 {
+			link["network"] = "backup"
+		}
 		plan.Links = append(plan.Links, link)
 		plan.Chosen = append(plan.Chosen, n)
 	}
