@@ -89,41 +89,85 @@ void *__memcpy_chk(void *dest, const void *src, size_t len, size_t destlen) {
     return memcpy(dest, src, len);
 }
 
-// Modern NPTL pthread_cond redirection
+// Modern NPTL pthread_cond & stdio redirection: resolved once in constructor
+// to eliminate per-call lazy-init data races across QyProxy worker threads.
+static pthread_once_t g_syms_once = PTHREAD_ONCE_INIT;
+static int g_syms_ready = 0;
+
+static int (*real_cond_init)(pthread_cond_t *, const pthread_condattr_t *) = NULL;
+static int (*real_cond_destroy)(pthread_cond_t *) = NULL;
+static int (*real_cond_wait)(pthread_cond_t *, pthread_mutex_t *) = NULL;
+static int (*real_cond_timedwait)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *) = NULL;
+static int (*real_cond_signal)(pthread_cond_t *) = NULL;
+static int (*real_cond_broadcast)(pthread_cond_t *) = NULL;
+
+static int (*real_fflush)(FILE *) = NULL;
+static size_t (*real_fwrite)(const void *, size_t, size_t, FILE *) = NULL;
+static int (*real_fputs)(const char *, FILE *) = NULL;
+static int (*real_fputc)(int, FILE *) = NULL;
+static size_t (*real_fread)(void *, size_t, size_t, FILE *) = NULL;
+static int (*real_fclose)(FILE *) = NULL;
+static int (*real_vfprintf)(FILE *, const char *, va_list) = NULL;
+
+static void *resolve_glibc_sym(const char *name, const char *ver) {
+    void *p = dlvsym(RTLD_DEFAULT, name, ver);
+    if (!p) p = dlsym(RTLD_NEXT, name);
+    return p;
+}
+
+static void do_resolve_libc_syms(void) {
+    real_cond_init = (int (*)(pthread_cond_t *, const pthread_condattr_t *))resolve_glibc_sym("pthread_cond_init", "GLIBC_2.3.2");
+    real_cond_destroy = (int (*)(pthread_cond_t *))resolve_glibc_sym("pthread_cond_destroy", "GLIBC_2.3.2");
+    real_cond_wait = (int (*)(pthread_cond_t *, pthread_mutex_t *))resolve_glibc_sym("pthread_cond_wait", "GLIBC_2.3.2");
+    real_cond_timedwait = (int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *))resolve_glibc_sym("pthread_cond_timedwait", "GLIBC_2.3.2");
+    real_cond_signal = (int (*)(pthread_cond_t *))resolve_glibc_sym("pthread_cond_signal", "GLIBC_2.3.2");
+    real_cond_broadcast = (int (*)(pthread_cond_t *))resolve_glibc_sym("pthread_cond_broadcast", "GLIBC_2.3.2");
+
+    real_fflush = (int (*)(FILE *))resolve_glibc_sym("fflush", "GLIBC_2.2.5");
+    real_fwrite = (size_t (*)(const void *, size_t, size_t, FILE *))resolve_glibc_sym("fwrite", "GLIBC_2.2.5");
+    real_fputs = (int (*)(const char *, FILE *))resolve_glibc_sym("fputs", "GLIBC_2.2.5");
+    real_fputc = (int (*)(int, FILE *))resolve_glibc_sym("fputc", "GLIBC_2.2.5");
+    real_fread = (size_t (*)(void *, size_t, size_t, FILE *))resolve_glibc_sym("fread", "GLIBC_2.2.5");
+    real_fclose = (int (*)(FILE *))resolve_glibc_sym("fclose", "GLIBC_2.2.5");
+    real_vfprintf = (int (*)(FILE *, const char *, va_list))resolve_glibc_sym("vfprintf", "GLIBC_2.2.5");
+
+    __atomic_store_n(&g_syms_ready, 1, __ATOMIC_RELEASE);
+}
+
+static inline void resolve_libc_syms(void) {
+    if (!__atomic_load_n(&g_syms_ready, __ATOMIC_ACQUIRE)) {
+        pthread_once(&g_syms_once, do_resolve_libc_syms);
+    }
+}
+
 int qy_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr) {
-    static int (*real)(pthread_cond_t *, const pthread_condattr_t *) = NULL;
-    if (!real) real = (int (*)(pthread_cond_t *, const pthread_condattr_t *))dlvsym(RTLD_DEFAULT, "pthread_cond_init", "GLIBC_2.3.2");
-    return real(cond, attr);
+    resolve_libc_syms();
+    return real_cond_init(cond, attr);
 }
 
 int qy_cond_destroy(pthread_cond_t *cond) {
-    static int (*real)(pthread_cond_t *) = NULL;
-    if (!real) real = (int (*)(pthread_cond_t *))dlvsym(RTLD_DEFAULT, "pthread_cond_destroy", "GLIBC_2.3.2");
-    return real(cond);
+    resolve_libc_syms();
+    return real_cond_destroy(cond);
 }
 
 int qy_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
-    static int (*real)(pthread_cond_t *, pthread_mutex_t *) = NULL;
-    if (!real) real = (int (*)(pthread_cond_t *, pthread_mutex_t *))dlvsym(RTLD_DEFAULT, "pthread_cond_wait", "GLIBC_2.3.2");
-    return real(cond, mutex);
+    resolve_libc_syms();
+    return real_cond_wait(cond, mutex);
 }
 
 int qy_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *abstime) {
-    static int (*real)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *) = NULL;
-    if (!real) real = (int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *))dlvsym(RTLD_DEFAULT, "pthread_cond_timedwait", "GLIBC_2.3.2");
-    return real(cond, mutex, abstime);
+    resolve_libc_syms();
+    return real_cond_timedwait(cond, mutex, abstime);
 }
 
 int qy_cond_signal(pthread_cond_t *cond) {
-    static int (*real)(pthread_cond_t *) = NULL;
-    if (!real) real = (int (*)(pthread_cond_t *))dlvsym(RTLD_DEFAULT, "pthread_cond_signal", "GLIBC_2.3.2");
-    return real(cond);
+    resolve_libc_syms();
+    return real_cond_signal(cond);
 }
 
 int qy_cond_broadcast(pthread_cond_t *cond) {
-    static int (*real)(pthread_cond_t *) = NULL;
-    if (!real) real = (int (*)(pthread_cond_t *))dlvsym(RTLD_DEFAULT, "pthread_cond_broadcast", "GLIBC_2.3.2");
-    return real(cond);
+    resolve_libc_syms();
+    return real_cond_broadcast(cond);
 }
 
 int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr) __attribute__((weak, alias("qy_cond_init")));
@@ -234,62 +278,38 @@ static inline FILE* translate_file(FILE* fp) {
 }
 
 int fflush(FILE *stream) {
-    static int (*real_fflush)(FILE *) = NULL;
-    if (!real_fflush) {
-        real_fflush = (int (*)(FILE *))dlvsym(RTLD_DEFAULT, "fflush", "GLIBC_2.2.5");
-        if (!real_fflush) real_fflush = dlsym(RTLD_NEXT, "fflush");
-    }
+    resolve_libc_syms();
     if (!real_fflush) return 0;
     if (!stream) return real_fflush(NULL);
     return real_fflush(translate_file(stream));
 }
 
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
-    static size_t (*real_fwrite)(const void *, size_t, size_t, FILE *) = NULL;
-    if (!real_fwrite) {
-        real_fwrite = (size_t (*)(const void *, size_t, size_t, FILE *))dlvsym(RTLD_DEFAULT, "fwrite", "GLIBC_2.2.5");
-        if (!real_fwrite) real_fwrite = dlsym(RTLD_NEXT, "fwrite");
-    }
+    resolve_libc_syms();
     if (!real_fwrite) return 0;
     return real_fwrite(ptr, size, nmemb, translate_file(stream));
 }
 
 int fputs(const char *s, FILE *stream) {
-    static int (*real_fputs)(const char *, FILE *) = NULL;
-    if (!real_fputs) {
-        real_fputs = (int (*)(const char *, FILE *))dlvsym(RTLD_DEFAULT, "fputs", "GLIBC_2.2.5");
-        if (!real_fputs) real_fputs = dlsym(RTLD_NEXT, "fputs");
-    }
+    resolve_libc_syms();
     if (!real_fputs) return 0;
     return real_fputs(s, translate_file(stream));
 }
 
 int fputc(int c, FILE *stream) {
-    static int (*real_fputc)(int, FILE *) = NULL;
-    if (!real_fputc) {
-        real_fputc = (int (*)(int, FILE *))dlvsym(RTLD_DEFAULT, "fputc", "GLIBC_2.2.5");
-        if (!real_fputc) real_fputc = dlsym(RTLD_NEXT, "fputc");
-    }
+    resolve_libc_syms();
     if (!real_fputc) return 0;
     return real_fputc(c, translate_file(stream));
 }
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
-    static size_t (*real_fread)(void *, size_t, size_t, FILE *) = NULL;
-    if (!real_fread) {
-        real_fread = (size_t (*)(void *, size_t, size_t, FILE *))dlvsym(RTLD_DEFAULT, "fread", "GLIBC_2.2.5");
-        if (!real_fread) real_fread = dlsym(RTLD_NEXT, "fread");
-    }
+    resolve_libc_syms();
     if (!real_fread) return 0;
     return real_fread(ptr, size, nmemb, translate_file(stream));
 }
 
 int fclose(FILE *stream) {
-    static int (*real_fclose)(FILE *) = NULL;
-    if (!real_fclose) {
-        real_fclose = (int (*)(FILE *))dlvsym(RTLD_DEFAULT, "fclose", "GLIBC_2.2.5");
-        if (!real_fclose) real_fclose = dlsym(RTLD_NEXT, "fclose");
-    }
+    resolve_libc_syms();
     if (!real_fclose) return 0;
     FILE *t = translate_file(stream);
     if (t == stdin || t == stdout || t == stderr) return 0;
@@ -297,11 +317,7 @@ int fclose(FILE *stream) {
 }
 
 int fprintf(FILE *stream, const char *fmt, ...) {
-    static int (*real_vfprintf)(FILE *, const char *, va_list) = NULL;
-    if (!real_vfprintf) {
-        real_vfprintf = (int (*)(FILE *, const char *, va_list))dlvsym(RTLD_DEFAULT, "vfprintf", "GLIBC_2.2.5");
-        if (!real_vfprintf) real_vfprintf = dlsym(RTLD_NEXT, "vfprintf");
-    }
+    resolve_libc_syms();
     if (!real_vfprintf) return 0;
     va_list ap;
     va_start(ap, fmt);
@@ -311,17 +327,14 @@ int fprintf(FILE *stream, const char *fmt, ...) {
 }
 
 int vfprintf(FILE *stream, const char *fmt, va_list ap) {
-    static int (*real_vfprintf)(FILE *, const char *, va_list) = NULL;
-    if (!real_vfprintf) {
-        real_vfprintf = (int (*)(FILE *, const char *, va_list))dlvsym(RTLD_DEFAULT, "vfprintf", "GLIBC_2.2.5");
-        if (!real_vfprintf) real_vfprintf = dlsym(RTLD_NEXT, "vfprintf");
-    }
+    resolve_libc_syms();
     if (!real_vfprintf) return 0;
     return real_vfprintf(translate_file(stream), fmt, ap);
 }
 
 __attribute__((constructor))
 static void init_bionic_compat(void) {
+    resolve_libc_syms();
     bionic_ctype_table[0] = 0; // for EOF (-1)
     for (int i = 0; i < 256; i++) {
         char val = 0;

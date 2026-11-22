@@ -1,6 +1,7 @@
 #include "qyproxy_bridge.h"
 
 #include <iostream>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -120,7 +121,14 @@ static bool my_socket_protect(void* self, int fd, bool is_ipv6) {
 static bool my_log_hook(void* self, ndk_string* log_msg) {
     const char* msg = ndk_c_str(log_msg);
     if (msg && msg[0]) {
-        std::cout << "[QY_LOG] " << msg << std::endl;
+        char buf[1024];
+        int n = snprintf(buf, sizeof(buf), "[QY_LOG] %s\n", msg);
+        if (n > 0) {
+            size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+            buf[len - 1] = '\n';
+            ssize_t ignored = write(STDOUT_FILENO, buf, len);
+            (void)ignored;
+        }
     }
     return true;
 }
