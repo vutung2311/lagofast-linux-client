@@ -879,21 +879,17 @@ func (c *Client) GetGameRoutingSubnets(gameID, zoneID int) ([]string, error) {
 		}
 	}
 
-	// The three sources are independent; fetch them concurrently and merge.
+	// Fetch zone ping IPs and acct_detail_all detection IPs concurrently.
+	// Do not mix relay node IPs into game routes unless no game server IPs are reported.
 	var (
 		wg         sync.WaitGroup
 		pingIPs    []string
-		nodes      []model.NodeItem
 		acctDetail *model.AcctDetailAllResponse
 	)
-	wg.Add(3)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		c.extractZonePingIPs(gameID, zoneID, func(ip string) { pingIPs = append(pingIPs, ip) })
-	}()
-	go func() {
-		defer wg.Done()
-		nodes, _ = c.GetGameNodesForZone(gameID, zoneID)
 	}()
 	go func() {
 		defer wg.Done()
@@ -904,13 +900,17 @@ func (c *Client) GetGameRoutingSubnets(gameID, zoneID int) ([]string, error) {
 	for _, ip := range pingIPs {
 		addSubnet(ip)
 	}
-	for _, n := range nodes {
-		addSubnet(n.NodeIP)
-	}
 	if acctDetail != nil {
 		for _, pz := range acctDetail.DelayDetectPingZones {
 			for _, ip := range pz.DetectionIP {
 				addSubnet(ip)
+			}
+		}
+	}
+	if len(subnets) == 0 {
+		if nodes, err := c.GetGameNodesForZone(gameID, zoneID); err == nil {
+			for _, n := range nodes {
+				addSubnet(n.NodeIP)
 			}
 		}
 	}
