@@ -280,19 +280,38 @@ func PublicHopIPs(nodes ...MultiHopNode) []string {
 	return out
 }
 
-// PickLinks chooses the main path and, when available, a parallel link with a
-// different entry hop from the replica set, so the two links do not share a
-// first hop (and its local congestion).
+// maxBackupDeltaMs caps how much slower a backup link may be relative to the
+// primary link before we skip it rather than risking failover latency spikes.
+const maxBackupDeltaMs = 8.0
+
+// PickLinks chooses the main path and, when available, the lowest-latency
+// distinct-entry backup path across replicas and main[1:] within maxBackupDeltaMs.
 func PickLinks(main, replicas []MultiHopNode) []MultiHopNode {
 	if len(main) == 0 {
 		return nil
 	}
-	picked := []MultiHopNode{main[0]}
-	for _, r := range append(append([]MultiHopNode(nil), replicas...), main[1:]...) {
-		if r.PublicIP != "" && r.PublicIP != main[0].PublicIP {
-			picked = append(picked, r)
-			break
+	primary := main[0]
+	primaryEff := effectivePathDelay(primary)
+	picked := []MultiHopNode{primary}
+
+	var bestBackup MultiHopNode
+	var bestEff float64
+	found := false
+
+	// Check replicas before main[1:] so ties break in favor of replica diversity.
+	for _, cand := range append(append([]MultiHopNode(nil), replicas...), main[1:]...) {
+		if cand.PublicIP == "" || cand.PublicIP == primary.PublicIP {
+			continue
 		}
+		eff := effectivePathDelay(cand)
+		if !found || eff < bestEff {
+			bestBackup = cand
+			bestEff = eff
+			found = true
+		}
+	}
+	if found && bestEff <= primaryEff+maxBackupDeltaMs {
+		picked = append(picked, bestBackup)
 	}
 	return picked
 }
@@ -305,9 +324,14 @@ type MultiHopPlan struct {
 	Measured  int                      // candidates that answered ICMP
 }
 
-// PlanMultiHop runs candidates -> ICMP delays -> shortest paths -> links.
+// PlanMultiHop runs candidates -> ICMP delays -> shortest paths -> up to 2 links.
 // It needs no tunnel and is safe to run while other connect work proceeds.
 func (c *Client) PlanMultiHop(gameID, zoneID int) (*MultiHopPlan, error) {
+	return c.PlanMultiHopLinks(gameID, zoneID, 2)
+}
+
+// PlanMultiHopLinks runs candidates -> ICMP delays -> shortest paths -> at most maxLinks links.
+func (c *Client) PlanMultiHopLinks(gameID, zoneID, maxLinks int) (*MultiHopPlan, error) {
 	cands, err := c.GetMultiHopCandidates(gameID, zoneID)
 	if err != nil {
 		return nil, err
@@ -320,8 +344,12 @@ func (c *Client) PlanMultiHop(gameID, zoneID int) (*MultiHopPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	chosen := PickLinks(main, replicas)
+	if maxLinks > 0 && len(chosen) > maxLinks {
+		chosen = chosen[:maxLinks]
+	}
 	plan := &MultiHopPlan{Measured: len(delays)}
-	for _, n := range PickLinks(main, replicas) {
+	for _, n := range chosen {
 		link, err := BuildMultiLink(n)
 		if err != nil {
 			continue

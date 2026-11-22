@@ -93,6 +93,35 @@ func TestPickLinksUsesDistinctEntries(t *testing.T) {
 	}
 }
 
+func TestPickLinksPrefersFasterMainOverSlowerReplica(t *testing.T) {
+	primary := MultiHopNode{PublicIP: "1.1.1.1", Delay: 30}
+	fastMain := MultiHopNode{PublicIP: "2.2.2.2", Delay: 32}
+	slowReplica := MultiHopNode{PublicIP: "3.3.3.3", Delay: 43}
+	got := PickLinks([]MultiHopNode{primary, fastMain}, []MultiHopNode{slowReplica})
+	if len(got) != 2 || got[1].PublicIP != "2.2.2.2" {
+		t.Fatalf("expected faster main[1] (32ms) over slower replica (43ms), got %+v", got)
+	}
+}
+
+func TestPickLinksTieBreaksToReplica(t *testing.T) {
+	primary := MultiHopNode{PublicIP: "1.1.1.1", Delay: 30}
+	mainAlt := MultiHopNode{PublicIP: "2.2.2.2", Delay: 32}
+	repAlt := MultiHopNode{PublicIP: "3.3.3.3", Delay: 32}
+	got := PickLinks([]MultiHopNode{primary, mainAlt}, []MultiHopNode{repAlt})
+	if len(got) != 2 || got[1].PublicIP != "3.3.3.3" {
+		t.Fatalf("expected tie to prefer replica entry 3.3.3.3, got %+v", got)
+	}
+}
+
+func TestPickLinksDropsSlowBackup(t *testing.T) {
+	primary := MultiHopNode{PublicIP: "1.1.1.1", Delay: 30}
+	tooSlow := MultiHopNode{PublicIP: "3.3.3.3", Delay: 42} // +12ms > 8ms cap
+	got := PickLinks([]MultiHopNode{primary}, []MultiHopNode{tooSlow})
+	if len(got) != 1 || got[0].PublicIP != "1.1.1.1" {
+		t.Fatalf("expected slow backup (+12ms) to be omitted, got %+v", got)
+	}
+}
+
 func TestShortestPathsRequestAndDecode(t *testing.T) {
 	areas := `[{"area":"sg","nodes":[` +
 		`{"id":2,"publicip":"2.2.2.2","delay":31.0,"path":[{"ip":"2.2.2.2","tcp_port":[1]}]},` +
