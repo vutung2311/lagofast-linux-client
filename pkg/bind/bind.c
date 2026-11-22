@@ -52,11 +52,17 @@ static struct cidr_entry g_game_subnets[MAX_GAME_SUBNETS];
 static int g_game_subnet_count = 0;
 
 static void load_game_subnets(void) {
+    FILE *fp = NULL;
     const char *path = getenv("LAGOFAST_SUBNETS_FILE");
-    if (!path || !path[0]) {
-        path = "/run/lagofast/subnets";
+    if (path && path[0]) {
+        fp = fopen(path, "r");
+    } else {
+        fp = fopen("/run/lagofast/subnets", "r");
+        if (!fp) {
+            /* Steam Runtime / umu-run srt-bwrap mounts the host filesystem under /run/host */
+            fp = fopen("/run/host/run/lagofast/subnets", "r");
+        }
     }
-    FILE *fp = fopen(path, "r");
     if (!fp) return;
 
     char line[64];
@@ -184,6 +190,13 @@ int dup3(int oldfd, int newfd, int flags) {
     return ret;
 }
 
+static inline void configure_udp_buffers(int sockfd) {
+    int bufsize = 4 * 1024 * 1024;
+    real_setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+    bufsize = 2 * 1024 * 1024;
+    real_setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+}
+
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     if (!real_connect) resolve_all();
     if (addr && addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
@@ -194,10 +207,12 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
         if (!is_loopback(ip) && !is_local_lan(ip)) {
             int one = 1;
             /* TCP_NODELAY doubles as a cheap stream-socket probe: on UDP it fails
-             * with ENOPROTOOPT and the remaining TCP-only options are skipped. */
+             * with ENOPROTOOPT and we expand the UDP socket buffers instead. */
             if (real_setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
                 real_setsockopt(sockfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
                 real_setsockopt(sockfd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 4);
+            } else if (port != 53) {
+                configure_udp_buffers(sockfd);
             }
 
             int is_web_port = (port == 80 || port == 443 || port == 8080 || port == 8443 || port == 8000);
@@ -220,11 +235,12 @@ static inline void maybe_configure_udp(int sockfd, const struct sockaddr *dest, 
     uint16_t port = ntohs(sin->sin_port);
     if (is_loopback(ip) || is_local_lan(ip) || port == 53) return;
 
-    real_setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, g_device, g_device_len);
-    int bufsize = 4 * 1024 * 1024;
-    real_setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
-    bufsize = 2 * 1024 * 1024;
-    real_setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+    /* Leave FD_UDP_CONFIGURED unset if binding fails (e.g. lagofast0 not up yet)
+     * so later packets can retry once the interface appears. */
+    if (real_setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, g_device, g_device_len) != 0) {
+        return;
+    }
+    configure_udp_buffers(sockfd);
 
     fd_state_set(sockfd, FD_UDP_CONFIGURED);
 }
