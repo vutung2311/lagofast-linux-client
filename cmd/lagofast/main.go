@@ -217,7 +217,9 @@ func main() {
 		zoneIDFlag := connCmd.Int("z", 0, "Zone ID (optional)")
 		nodeIP := connCmd.String("n", "", "Optional custom node IP")
 		tunName := connCmd.String("i", "lagofast0", "TUN interface name")
-		multiHop := connCmd.Bool("multihop", true, "Enable multi-hop dual links")
+		multiHop := connCmd.Bool("multihop", true, "Enable multi-hop links")
+		multiHopLinks := connCmd.Int("multihop-links", 2, "Maximum multi-hop links (1 or 2)")
+		kcp := connCmd.Bool("kcp", true, "Enable QyProxy KCP tunnel with adaptive packet duplication")
 		connCmd.Parse(os.Args[2:])
 
 		if *gameID == 0 {
@@ -235,7 +237,16 @@ func main() {
 			zoneID = 45983 // Singapore zone
 		}
 
-		// Overlap API metadata, game routing subnets, and multi-hop planning with the relay benchmark.
+		mhMaxLinks := *multiHopLinks
+		if !*multiHop {
+			mhMaxLinks = 0
+		} else if mhMaxLinks <= 0 {
+			mhMaxLinks = 2
+		}
+
+		// Overlap API metadata, game routing subnets, candidate node list, and multi-hop planning.
+		// Delay UDP relay benchmarking until multi-hop planning finishes so ICMP and UDP bursts
+		// do not interfere on wlan0.
 		type acctResult struct {
 			detail *model.AcctDetailAllResponse
 			err    error
@@ -244,8 +255,13 @@ func main() {
 			cidrs []string
 			err   error
 		}
+		type candResult struct {
+			nodes []model.NodeItem
+			err   error
+		}
 		acctCh := make(chan acctResult, 1)
 		subnetCh := make(chan subnetResult, 1)
+		candCh := make(chan candResult, 1)
 		mhCh := make(chan *api.MultiHopPlan, 1)
 		go func() {
 			d, err := client.GetAcctDetailAll(*gameID, zoneID)
@@ -255,9 +271,13 @@ func main() {
 			c, err := client.GetGameRoutingSubnets(*gameID, zoneID)
 			subnetCh <- subnetResult{c, err}
 		}()
-		if *multiHop && zoneID > 0 {
+		go func() {
+			n, err := client.GetGameNodesForZone(*gameID, zoneID)
+			candCh <- candResult{n, err}
+		}()
+		if mhMaxLinks > 0 && zoneID > 0 {
 			go func() {
-				plan, err := client.PlanMultiHop(*gameID, zoneID)
+				plan, err := client.PlanMultiHopLinks(*gameID, zoneID, mhMaxLinks)
 				if err != nil {
 					fmt.Printf("Multi-hop unavailable, using single relay: %v\n", err)
 				}
@@ -267,9 +287,28 @@ func main() {
 			mhCh <- nil
 		}
 
+		var mhPlan *api.MultiHopPlan
+		select {
+		case mhPlan = <-mhCh:
+		case <-time.After(15 * time.Second):
+			fmt.Println("Multi-hop planning timed out, using single relay")
+		}
+
+		candRes := <-candCh
+		candidateNodes, candidateErr := candRes.nodes, candRes.err
+
 		nodePort := 9993
 		groupIDStr := "320"
-		if *nodeIP == "" {
+		if *nodeIP == "" && mhPlan != nil && len(mhPlan.Links) > 0 {
+			fmt.Printf("Multi-hop active (%d links); skipping single-relay UDP benchmark.\n", len(mhPlan.Links))
+			if candidateErr == nil && len(candidateNodes) > 0 {
+				*nodeIP = candidateNodes[0].NodeIP
+				nodePort = candidateNodes[0].Port
+				if candidateNodes[0].GroupID > 0 {
+					groupIDStr = fmt.Sprintf("%d", candidateNodes[0].GroupID)
+				}
+			}
+		} else if *nodeIP == "" {
 			var bestNode *model.NodeItem
 			var rtt time.Duration
 			var nodeErr error
@@ -305,18 +344,12 @@ func main() {
 		}
 
 		var bypassCIDRs []string
-		if candidateNodes, err := client.GetGameNodesForZone(*gameID, zoneID); err == nil {
+		if candidateErr == nil {
 			for _, cn := range candidateNodes {
 				if cn.NodeIP != "" && cn.NodeIP != *nodeIP {
 					bypassCIDRs = append(bypassCIDRs, cn.NodeIP+"/32")
 				}
 			}
-		}
-		var mhPlan *api.MultiHopPlan
-		select {
-		case mhPlan = <-mhCh:
-		case <-time.After(15 * time.Second):
-			fmt.Println("Multi-hop planning timed out, using single relay")
 		}
 		if mhPlan != nil {
 			for i, n := range mhPlan.Chosen {
@@ -331,6 +364,7 @@ func main() {
 		}
 
 		cleanupBypass, routeErr := tunnel.SetupBypassRoutes(*nodeIP, bypassCIDRs)
+		bypassOK := (routeErr == nil)
 		if routeErr != nil {
 			fmt.Printf("Warning setting bypass routes: %v\n", routeErr)
 		} else {
@@ -369,21 +403,11 @@ func main() {
 		}
 		defer dev.Close()
 
-		gameConfig := map[string]interface{}{
-			"confuse":            7,
-			"enableProxyModeDNS": false,
-			"enableUdpTunnel":    true,
-			"nat_open":           false,
+		var acctCustom map[string]interface{}
+		if acctDetail != nil {
+			acctCustom = acctDetail.CustomConfig
 		}
-		if acctDetail != nil && acctDetail.CustomConfig != nil {
-			if gc, ok := acctDetail.CustomConfig["qyproxy_game_config"].(map[string]interface{}); ok {
-				for k, v := range gc {
-					gameConfig[k] = v
-				}
-				gameConfig["enableProxyModeDNS"] = false
-			}
-		}
-		gameConfig["log_level"] = tunnel.NativeLogLevel()
+		gameConfig := tunnel.BuildGameConfig(acctCustom, *kcp)
 
 		tunnelConfig := map[string]interface{}{
 			"server": map[string]interface{}{
@@ -465,7 +489,11 @@ func main() {
 		if subnetRes.err != nil {
 			fmt.Printf("Warning: dynamic routing subnets lookup failed: %v\n", subnetRes.err)
 		} else if len(subnetRes.cidrs) > 0 {
-			activeCIDRs, cleanupTunRoutes := tunnel.SetupTunRoutes(dev.Name, *nodeIP, subnetRes.cidrs)
+			excludeIP := *nodeIP
+			if bypassOK {
+				excludeIP = ""
+			}
+			activeCIDRs, cleanupTunRoutes := tunnel.SetupTunRoutes(dev.Name, excludeIP, subnetRes.cidrs)
 			defer cleanupTunRoutes()
 			if err := tunnel.WriteActiveSubnets("", activeCIDRs); err == nil {
 				defer tunnel.RemoveActiveSubnets("")

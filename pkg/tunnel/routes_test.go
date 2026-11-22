@@ -88,3 +88,31 @@ func TestWriteAndRemoveActiveSubnets(t *testing.T) {
 		t.Fatalf("expected subnets file to be removed, stat err=%v", err)
 	}
 }
+
+func TestBuildGameConfig(t *testing.T) {
+	custom := map[string]interface{}{
+		"qyproxy_game_config": map[string]interface{}{
+			"enableProxyModeDNS": true,
+			"log_level":          "DEBUG",
+			"confuse":            9,
+		},
+	}
+	cfg := BuildGameConfig(custom, true)
+	if cfg["enableProxyModeDNS"] != false {
+		t.Fatalf("expected enableProxyModeDNS=false, got %v", cfg["enableProxyModeDNS"])
+	}
+	if cfg["confuse"] != 9 {
+		t.Fatalf("expected server confuse=9 preserved, got %v", cfg["confuse"])
+	}
+	if cfg["enableKcp"] != true || cfg["enableKcpFully"] != true || cfg["enableKcpTunnel"] != true {
+		t.Fatalf("expected KCP enabled, got %+v", cfg)
+	}
+	if _, ok := cfg["kcpDupRulers"]; !ok {
+		t.Fatalf("expected kcpDupRulers present when kcpEnabled=true")
+	}
+
+	noKCP := BuildGameConfig(custom, false)
+	if _, ok := noKCP["kcpDupRulers"]; ok {
+		t.Fatalf("expected kcpDupRulers omitted when kcpEnabled=false")
+	}
+}

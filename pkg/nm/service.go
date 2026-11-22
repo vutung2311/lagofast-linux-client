@@ -249,9 +249,10 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 		}
 	}
 
-	// None of these depend on which node wins the benchmark, so start them now
-	// and let the HTTPS round trips overlap the ~3 s UDP probe phase. The client
-	// memoizes and de-duplicates the shared node list / acct_detail_all calls.
+	// Fetch metadata, routing subnets, and candidate nodes concurrently with
+	// multi-hop planning. Avoid running the UDP relay benchmark until we know
+	// whether multi-hop failed, so concurrent UDP and ICMP bursts don't add
+	// queue jitter to each other on wlan0.
 	type acctResult struct {
 		detail *model.AcctDetailAllResponse
 		err    error
@@ -260,8 +261,13 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 		cidrs []string
 		err   error
 	}
+	type candResult struct {
+		nodes []model.NodeItem
+		err   error
+	}
 	acctCh := make(chan acctResult, 1)
 	subnetCh := make(chan subnetResult, 1)
+	candCh := make(chan candResult, 1)
 	go func() {
 		d, err := s.apiClient.GetAcctDetailAll(gameID, zoneID)
 		acctCh <- acctResult{d, err}
@@ -270,19 +276,29 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 		c, err := s.apiClient.GetGameRoutingSubnets(gameID, zoneID)
 		subnetCh <- subnetResult{c, err}
 	}()
+	go func() {
+		n, err := s.apiClient.GetGameNodesForZone(gameID, zoneID)
+		candCh <- candResult{n, err}
+	}()
 
-	// Multi-hop: ICMP-probe the zone's hop entry candidates and ask the server
-	// for ranked paths, in parallel with the relay benchmark. The selected
-	// relay stays the control session ("server"); the paths are added as
-	// parallel "multiLink" links, so a failure here only loses the extra links.
-	multiHopEnabled := true
-	if v, ok := vpnSetting(vpnData, "multihop"); ok && (v == "off" || v == "0" || v == "false") {
-		multiHopEnabled = false
+	multiHopMaxLinks := 2
+	if v, ok := vpnSetting(vpnData, "multihop"); ok {
+		switch v {
+		case "off", "0", "false":
+			multiHopMaxLinks = 0
+		case "1":
+			multiHopMaxLinks = 1
+		}
 	}
+	kcpEnabled := true
+	if v, ok := vpnSetting(vpnData, "kcp"); ok && (v == "off" || v == "0" || v == "false") {
+		kcpEnabled = false
+	}
+
 	mhCh := make(chan *api.MultiHopPlan, 1)
-	if multiHopEnabled && zoneID > 0 {
+	if multiHopMaxLinks > 0 && zoneID > 0 {
 		go func() {
-			plan, err := s.apiClient.PlanMultiHop(gameID, zoneID)
+			plan, err := s.apiClient.PlanMultiHopLinks(gameID, zoneID, multiHopMaxLinks)
 			if err != nil {
 				log.Printf("[NM-LagoFast] Multi-hop unavailable, using single relay: %v", err)
 			}
@@ -292,6 +308,16 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 		mhCh <- nil
 	}
 
+	var mhPlan *api.MultiHopPlan
+	select {
+	case mhPlan = <-mhCh:
+	case <-time.After(15 * time.Second):
+		log.Printf("[NM-LagoFast] Multi-hop planning timed out, using single relay")
+	}
+
+	candRes := <-candCh
+	candidateNodes, candidateErr := candRes.nodes, candRes.err
+
 	explicitNodeIP, _ := vpnSetting(vpnData, "node_ip")
 	if explicitNodeIP != "" && explicitNodeIP != "auto" {
 		log.Printf("[NM-LagoFast] Using explicit node IP from settings: %s", explicitNodeIP)
@@ -299,6 +325,12 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 			NodeIP:   explicitNodeIP,
 			Port:     9993,
 			NodeName: "Configured-Node",
+		}
+	} else if mhPlan != nil && len(mhPlan.Links) > 0 {
+		log.Printf("[NM-LagoFast] Multi-hop active (%d links); skipping single-relay UDP benchmark", len(mhPlan.Links))
+		if candidateErr == nil && len(candidateNodes) > 0 {
+			n := candidateNodes[0]
+			s.activeNode = &n
 		}
 	} else if zoneID > 0 {
 		log.Printf("[NM-LagoFast] Running smart multi-probe stability benchmark (Game ID %d, Zone ID %d)...", gameID, zoneID)
@@ -332,19 +364,12 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 	}
 
 	var bypassCIDRs []string
-	candidateNodes, candidateErr := s.apiClient.GetGameNodesForZone(gameID, zoneID)
 	if candidateErr == nil {
 		for _, cn := range candidateNodes {
 			if cn.NodeIP != "" && cn.NodeIP != nodeIP {
 				bypassCIDRs = append(bypassCIDRs, cn.NodeIP+"/32")
 			}
 		}
-	}
-	var mhPlan *api.MultiHopPlan
-	select {
-	case mhPlan = <-mhCh:
-	case <-time.After(15 * time.Second):
-		log.Printf("[NM-LagoFast] Multi-hop planning timed out, using single relay")
 	}
 	if mhPlan != nil {
 		for i, n := range mhPlan.Chosen {
@@ -361,6 +386,7 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 	}
 
 	cleanupRoute, routeErr := setupBypassRoutes(nodeIP, bypassCIDRs)
+	bypassOK := (routeErr == nil)
 	if routeErr != nil {
 		log.Printf("[NM-LagoFast] Warning setting host route: %v", routeErr)
 	} else {
@@ -408,26 +434,11 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 		groupIDStr = fmt.Sprintf("%d", s.activeNode.GroupID)
 	}
 
-	gameConfig := map[string]interface{}{
-		"confuse":            7,
-		"enableProxyModeDNS": false,
-		"enableUdpTunnel":    true,
-		"nat_open":           false,
+	var acctCustom map[string]interface{}
+	if acctDetail != nil {
+		acctCustom = acctDetail.CustomConfig
 	}
-	if acctDetail != nil && acctDetail.CustomConfig != nil {
-		if gc, ok := acctDetail.CustomConfig["qyproxy_game_config"].(map[string]interface{}); ok {
-			for k, v := range gc {
-				gameConfig[k] = v
-			}
-			// For PC games connecting directly by IP rather than DNS fake-IP,
-			// enableProxyModeDNS MUST be false so lwIP does not drop direct IP sessions.
-			gameConfig["enableProxyModeDNS"] = false
-		}
-	}
-	// DEBUG logging makes the native engine write synchronously to stdout from
-	// its packet threads. Pin the level after merging so the server-supplied
-	// config cannot re-enable it; set LAGOFAST_NATIVE_DEBUG=1 to diagnose.
-	gameConfig["log_level"] = tunnel.NativeLogLevel()
+	gameConfig := tunnel.BuildGameConfig(acctCustom, kcpEnabled)
 
 	// Construct QyProxy tunnel configuration
 	tunnelConfig := map[string]interface{}{
@@ -534,7 +545,7 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 		if err != nil {
 			continue
 		}
-		if nodeIPParsed != nil && ipnet.Contains(nodeIPParsed) {
+		if !bypassOK && nodeIPParsed != nil && ipnet.Contains(nodeIPParsed) {
 			log.Printf("[NM-LagoFast] Excluding subnet %s containing relay node %s to avoid routing loop", cidr, nodeIP)
 			continue
 		}
