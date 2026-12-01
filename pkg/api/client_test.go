@@ -1,11 +1,36 @@
 package api
 
 import (
+	"os"
 	"testing"
 	"time"
 )
 
+// Tests that reach LagoFast's production API or relays only run with
+// LAGOFAST_LIVE_TESTS=1, so a plain `go test ./...` stays offline.
+func requireLive(t *testing.T) {
+	t.Helper()
+	if os.Getenv("LAGOFAST_LIVE_TESTS") != "1" {
+		t.Skip("live LagoFast test; set LAGOFAST_LIVE_TESTS=1 to run")
+	}
+}
+
+// liveAuthClient returns a client using the caller's own session from
+// LAGOFAST_TEST_TOKEN / LAGOFAST_TEST_UID; no credentials live in the repo.
+func liveAuthClient(t *testing.T) *Client {
+	t.Helper()
+	requireLive(t)
+	token, uid := os.Getenv("LAGOFAST_TEST_TOKEN"), os.Getenv("LAGOFAST_TEST_UID")
+	if token == "" || uid == "" {
+		t.Skip("set LAGOFAST_TEST_TOKEN and LAGOFAST_TEST_UID to run")
+	}
+	client := NewClient("")
+	client.SetToken(token, uid)
+	return client
+}
+
 func TestClient_GetGameList(t *testing.T) {
+	requireLive(t)
 	client := NewClient("")
 	games, err := client.GetGameList("warzone")
 	if err != nil {
@@ -31,6 +56,7 @@ func TestClient_GetGameList(t *testing.T) {
 }
 
 func TestClient_GoogleLogin_RejectionOnInvalidToken(t *testing.T) {
+	requireLive(t)
 	client := NewClient("")
 	_, err := client.LoginWithGoogle("invalid_mock_jwt_token")
 	if err != nil {
@@ -41,6 +67,7 @@ func TestClient_GoogleLogin_RejectionOnInvalidToken(t *testing.T) {
 }
 
 func TestPingNode_Live(t *testing.T) {
+	requireLive(t)
 	rtt, err := PingNode("8.215.50.23", 9993, 1500*time.Millisecond)
 	if err != nil {
 		t.Logf("Ping live node skipped or timed out: %v", err)
@@ -50,19 +77,19 @@ func TestPingNode_Live(t *testing.T) {
 }
 
 func TestDecryptAcctPassword(t *testing.T) {
-	uid := "20261021200403000000000001114692"
-	encHex := "c2f062e436acced215ed3b6ec893b55a"
-	expected := "tposwy"
+	// Synthetic vector: AES-128-ECB, key = md5hex(uid)[:16], zero padding,
+	// produced by an independent encrypt implementation.
+	uid := "10000000000000000000000000000001"
+	encHex := "aa2d7062f644cdfbc51833c77ccba2e0"
+	expected := "example-pass"
 
 	decrypted, err := DecryptAcctPassword(uid, encHex)
 	if err != nil {
 		t.Fatalf("DecryptAcctPassword failed: %v", err)
 	}
-
 	if decrypted != expected {
 		t.Fatalf("Expected decrypted password %q, got %q", expected, decrypted)
 	}
-	t.Logf("Successfully decrypted password: %s", decrypted)
 }
 
 func TestHashPassword(t *testing.T) {
@@ -74,8 +101,7 @@ func TestHashPassword(t *testing.T) {
 }
 
 func TestSelectOptimalNode(t *testing.T) {
-	client := NewClient("")
-	client.SetToken("20261021200403000000000001114692_f4331fdf0b3343d087b9", "20261021200403000000000001114692")
+	client := liveAuthClient(t)
 	node, rtt, err := client.SelectOptimalNode(54758)
 	if err != nil {
 		t.Fatalf("SelectOptimalNode failed: %v", err)
@@ -84,8 +110,7 @@ func TestSelectOptimalNode(t *testing.T) {
 }
 
 func TestGetGameRoutingSubnetsDynamic(t *testing.T) {
-	client := NewClient("")
-	client.SetToken("20261021200403000000000001114692_f4331fdf0b3343d087b9", "20261021200403000000000001114692")
+	client := liveAuthClient(t)
 
 	subnets, err := client.GetGameRoutingSubnets(54758, 45983)
 	if err != nil {
@@ -93,4 +118,3 @@ func TestGetGameRoutingSubnetsDynamic(t *testing.T) {
 	}
 	t.Logf("Discovered %d subnets: %v", len(subnets), subnets)
 }
-

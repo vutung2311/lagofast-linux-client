@@ -1,12 +1,35 @@
 package tunnel
 
 import (
+	"encoding/json"
+	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
 
+func jsonString(v string) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// TestEngine_Lifecycle starts the real engine against a production relay, so it
+// only runs with LAGOFAST_LIVE_TESTS=1 and the caller's own credentials in
+// LAGOFAST_TEST_TOKEN, LAGOFAST_TEST_ACCOUNT and LAGOFAST_TEST_ACCT_PASSWORD.
 func TestEngine_Lifecycle(t *testing.T) {
+	if os.Getenv("LAGOFAST_LIVE_TESTS") != "1" {
+		t.Skip("live engine test; set LAGOFAST_LIVE_TESTS=1 to run")
+	}
+	token, account, acctPwd := os.Getenv("LAGOFAST_TEST_TOKEN"), os.Getenv("LAGOFAST_TEST_ACCOUNT"), os.Getenv("LAGOFAST_TEST_ACCT_PASSWORD")
+	if token == "" || account == "" || acctPwd == "" {
+		t.Skip("set LAGOFAST_TEST_TOKEN, LAGOFAST_TEST_ACCOUNT and LAGOFAST_TEST_ACCT_PASSWORD to run")
+	}
+	libDir := os.Getenv("LAGOFAST_LIB_DIR")
+	if libDir == "" {
+		libDir = "/usr/lib/lagofast"
+	}
+
 	// Create mock socketpair to simulate TUN fd
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
@@ -15,7 +38,7 @@ func TestEngine_Lifecycle(t *testing.T) {
 	defer syscall.Close(fds[0])
 	defer syscall.Close(fds[1])
 
-	err = DefaultEngine.Init("/tmp/patch_test")
+	err = DefaultEngine.Init(libDir)
 	if err != nil {
 		t.Fatalf("Engine init failed: %v", err)
 	}
@@ -25,9 +48,9 @@ func TestEngine_Lifecycle(t *testing.T) {
 		"client":{
 			"protocol":"UDP",
 			"group_id":"320",
-			"login_token":"20261021200403000000000001114692_f4331fdf0b3343d087b9",
-			"username":"vutung.ct@gmail.com",
-			"password":"tposwy",
+			"login_token":@TOKEN@,
+			"username":@ACCOUNT@,
+			"password":@PASSWORD@,
 			"client_type":20,
 			"eventId":12345678,
 			"sn":"c7a544b6-7917-488b-b892-06b297b1028b",
@@ -52,6 +75,12 @@ func TestEngine_Lifecycle(t *testing.T) {
 		},
 		"customProfile":{"qyproxy_config":{"game_area":"sg"},"qyproxy_game_config":{"confuse":7,"enableProxyModeDNS":true,"enableUdpTunnel":true,"log_level":"DEBUG","nat_open":false}}
 	}`
+
+	configJSON = strings.NewReplacer(
+		"@TOKEN@", jsonString(token),
+		"@ACCOUNT@", jsonString(account),
+		"@PASSWORD@", jsonString(acctPwd),
+	).Replace(configJSON)
 
 	err = DefaultEngine.Start(configJSON, fds[0])
 	if err != nil {
