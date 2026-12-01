@@ -2,6 +2,8 @@
 
 #include <iostream>
 #include <cstdio>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -78,8 +80,36 @@ static int my_tun_establish(void* self) {
     return g_tun_fd;
 }
 
-static void my_event_cb(void* self, void* event) {
-    std::cout << "[QYPROXY] Native event callback received" << std::endl;
+// Event the engine passes to QyProxyClient::event_callback (vtable slot 29),
+// laid out from the copy it builds on its stack before the call at
+// libqyproxy-lib+0x3d8db.
+struct qy_event {
+    int32_t code;     // +0x00
+    int32_t sub;      // +0x04
+    ndk_string s1;    // +0x08
+    int32_t value;    // +0x20
+    int32_t pad24;
+    ndk_string s2;    // +0x28
+    uint64_t unk40;   // +0x40, not set by the copy above
+    ndk_string s3;    // +0x48
+};
+static_assert(offsetof(qy_event, s1) == 0x08, "qy_event.s1");
+static_assert(offsetof(qy_event, value) == 0x20, "qy_event.value");
+static_assert(offsetof(qy_event, s2) == 0x28, "qy_event.s2");
+static_assert(offsetof(qy_event, s3) == 0x48, "qy_event.s3");
+
+static void my_event_cb(void* self, qy_event* ev) {
+    if (!ev) return;
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf), "[QYPROXY] event code=%d sub=%d value=%d s1=%.200s s2=%.200s s3=%.200s\n",
+                     ev->code, ev->sub, ev->value,
+                     ndk_c_str(&ev->s1), ndk_c_str(&ev->s2), ndk_c_str(&ev->s3));
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        buf[len - 1] = '\n';
+        ssize_t ignored = write(STDOUT_FILENO, buf, len);
+        (void)ignored;
+    }
 }
 
 static std::mutex g_bind_mu;
@@ -295,9 +325,13 @@ static bool create_client() {
         g_vtable[i] = (void*)&my_tun_true;
     }
     g_vtable[19] = (void*)&my_tun_establish;
+    // Slot map from the SWIG JNI wrappers in libqyproxy-lib (call *0xd8..*0xf8):
+    // 27 get_client_type, 28 socket_protect, 29 event_callback, 30 tun_config,
+    // 31 log_hook. Slots 27 and 30 keep dummy_virtual_fn; only the JNI wrappers
+    // call them.
     g_fn_stop = (stop_t)orig_vtable[26];
-    g_vtable[27] = (void*)&my_event_cb;
     g_vtable[28] = (void*)&my_socket_protect;
+    g_vtable[29] = (void*)&my_event_cb;
     g_vtable[31] = (void*)&my_log_hook;
 
     *(void***)g_client = g_vtable;
