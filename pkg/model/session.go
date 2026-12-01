@@ -15,7 +15,7 @@ const (
 func GetConfigPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" || home == "/root" {
-		os.MkdirAll(GlobalConfigDir, 0755)
+		os.MkdirAll(GlobalConfigDir, 0700)
 		return filepath.Join(GlobalConfigDir, SessionFileName)
 	}
 	dir := filepath.Join(home, ConfigDirName)
@@ -94,5 +94,25 @@ func SaveSession(session *UserSession) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(GetConfigPath(), data, 0600)
+	// Write a 0600 temp file and rename it over the session, so an existing file
+	// with looser permissions is replaced rather than rewritten in place, and a
+	// crash never leaves a truncated session behind.
+	path := GetConfigPath()
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".session-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }

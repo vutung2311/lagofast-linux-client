@@ -71,10 +71,11 @@ pkexec bash -c "
     install -m 755 '$ROOT_DIR/plasma-plugin/plasmanetworkmanagement_lagofastui.so' /usr/lib/qt6/plugins/plasma/network/vpn/plasmanetworkmanagement_lagofastui.so
   fi
 
-  # Sync session for NetworkManager daemon
-  mkdir -p /etc/lagofast
-  if [ -f '/home/tung/.config/lagofast/session.json' ]; then
-    install -m 644 '/home/tung/.config/lagofast/session.json' /etc/lagofast/session.json
+  # Sync the installing user's session for the NetworkManager daemon. It holds
+  # a login token, so keep it root-only.
+  install -d -m 700 /etc/lagofast
+  if [ -f '$HOME/.config/lagofast/session.json' ]; then
+    install -m 600 '$HOME/.config/lagofast/session.json' /etc/lagofast/session.json
   fi
 
   # Reload D-Bus and NetworkManager configuration
