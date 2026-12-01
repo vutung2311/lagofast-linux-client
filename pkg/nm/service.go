@@ -206,7 +206,16 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 
 	log.Printf("[NM-LagoFast] Authenticating user %s...", username)
 	if token != "" {
-		s.apiClient.SetToken(token, "")
+		// Resolve the token to a full session: the rest of Connect needs
+		// s.session (Account for the engine, UID to decrypt the acct password).
+		session, err := s.apiClient.LoginWithToken(token)
+		if err != nil {
+			log.Printf("[NM-LagoFast] Token login failed: %v", err)
+			s.emitFailure(ErrorConfigFailed)
+			return dbus.NewError("org.freedesktop.NetworkManager.VPN.Error.ConfigFailed", []interface{}{err.Error()})
+		}
+		s.session = session
+		log.Printf("[NM-LagoFast] Authenticated with token, UID: %s", session.UID)
 	} else if username != "" && password != "" {
 		session, err := s.apiClient.Login(username, password)
 		if err != nil {
