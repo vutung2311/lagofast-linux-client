@@ -690,7 +690,7 @@ supports-multiple-connections=false
   </policy>
   <policy context="default">
     <deny own="org.freedesktop.NetworkManager.lagofast"/>
-    <allow send_destination="org.freedesktop.NetworkManager.lagofast"/>
+    <deny send_destination="org.freedesktop.NetworkManager.lagofast"/>
   </policy>
 </busconfig>
 `
