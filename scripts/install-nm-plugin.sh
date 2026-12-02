@@ -90,7 +90,7 @@ pkexec bash -c "
 echo "=== Automatically Adding NetworkManager VPN Connection ==="
 if nmcli connection show "LagoFast-WWM" >/dev/null 2>&1; then
   echo "Updating existing connection 'LagoFast-WWM'..."
-  nmcli connection modify "LagoFast-WWM" vpn.data "game_id=54758" ipv4.never-default yes connection.autoconnect no
+  nmcli connection modify "LagoFast-WWM" vpn.data "game_id=54758" ipv4.never-default yes ipv4.routes "" connection.autoconnect no
 else
   echo "Adding connection 'LagoFast-WWM' (Where Winds Meet)..."
   nmcli connection add type vpn vpn-type lagofast con-name "LagoFast-WWM" vpn.data "game_id=54758" ipv4.never-default yes connection.autoconnect no

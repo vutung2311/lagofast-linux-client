@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/lagofast/lagofast-vpn/pkg/api"
 	"github.com/lagofast/lagofast-vpn/pkg/auth"
+	"github.com/lagofast/lagofast-vpn/pkg/booster"
 	"github.com/lagofast/lagofast-vpn/pkg/model"
 	"github.com/lagofast/lagofast-vpn/pkg/tunnel"
 )
@@ -34,8 +34,9 @@ func printUsage() {
 	fmt.Println("  lagofast games [-q <search>]                List supported games")
 	fmt.Println("  lagofast nodes -g <game_id>                 List acceleration nodes for a game")
 	fmt.Println("  lagofast connect -g <game_id> [-n <node>]   Start game acceleration tunnel")
+	fmt.Println("  lagofast match [--name exe] [--game-path p] Dry-run check which running processes game-only capture matches")
 	fmt.Println("  lagofast run <command> [args...]            Launch game process with traffic bound to lagofast0")
-	fmt.Println("  lagofast status                             Display active session status")
+	fmt.Println("  lagofast status                             Display active session and TUN status")
 	fmt.Println("  lagofast logout                             Clear saved credentials")
 	fmt.Println("  lagofast nm-add [-g <game_id>] [-n <name>]  Add/update NetworkManager VPN profile")
 	fmt.Println("  lagofast nm-install                         Install NetworkManager VPN plugin")
@@ -211,30 +212,37 @@ func main() {
 			fmt.Printf("%-8d %-25s %-18s %-6d %s\n", n.NodeID, n.NodeName, n.NodeIP, n.Port, n.Country)
 		}
 
+	case "match":
+		runMatch(os.Args[2:])
+
 	case "connect":
 		connCmd := flag.NewFlagSet("connect", flag.ExitOnError)
 		gameID := connCmd.Int("g", 0, "Game ID")
 		zoneIDFlag := connCmd.Int("z", 0, "Zone ID (optional)")
 		nodeIP := connCmd.String("n", "", "Optional custom node IP")
-		tunName := connCmd.String("i", "lagofast0", "TUN interface name")
+		tunName := connCmd.String("i", tunnel.DefaultTunName, "TUN interface name")
+		mtu := connCmd.Int("mtu", tunnel.DefaultMTU, "TUN interface MTU")
 		multiHop := connCmd.Bool("multihop", true, "Enable multi-hop links")
 		multiHopLinks := connCmd.Int("multihop-links", 2, "Maximum multi-hop links (1 or 2)")
 		kcp := connCmd.Bool("kcp", true, "Enable QyProxy KCP tunnel with adaptive packet duplication")
+		captureFlag := connCmd.String("capture", "game", "Capture scope: game (only game processes) or all (all traffic to game CIDRs)")
+		var gameNames, gamePaths stringList
+		connCmd.Var(&gameNames, "game-name", "Extra executable name to capture (repeatable, e.g. wwm.exe)")
+		connCmd.Var(&gamePaths, "game-path", "Game executable or launch script to capture (repeatable)")
 		connCmd.Parse(os.Args[2:])
 
 		if *gameID == 0 {
 			fmt.Println("Error: -g <game_id> is required.")
 			return
 		}
-
 		if session == nil || session.Token == "" {
 			fmt.Println("Error: No active login session found. Please run 'lagofast login' first.")
 			return
 		}
-
-		zoneID := *zoneIDFlag
-		if zoneID == 0 && *gameID == 54758 {
-			zoneID = 45983 // Singapore zone
+		captureMode, err := booster.ParseCaptureMode(*captureFlag)
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			return
 		}
 
 		mhMaxLinks := *multiHopLinks
@@ -244,274 +252,58 @@ func main() {
 			mhMaxLinks = 2
 		}
 
-		// Overlap API metadata, game routing subnets, candidate node list, and multi-hop planning.
-		// Delay UDP relay benchmarking until multi-hop planning finishes so ICMP and UDP bursts
-		// do not interfere on wlan0.
-		type acctResult struct {
-			detail *model.AcctDetailAllResponse
-			err    error
-		}
-		type subnetResult struct {
-			cidrs []string
-			err   error
-		}
-		type candResult struct {
-			nodes []model.NodeItem
-			err   error
-		}
-		acctCh := make(chan acctResult, 1)
-		subnetCh := make(chan subnetResult, 1)
-		candCh := make(chan candResult, 1)
-		mhCh := make(chan *api.MultiHopPlan, 1)
-		go func() {
-			d, err := client.GetAcctDetailAll(*gameID, zoneID)
-			acctCh <- acctResult{d, err}
-		}()
-		go func() {
-			c, err := client.GetGameRoutingSubnets(*gameID, zoneID)
-			subnetCh <- subnetResult{c, err}
-		}()
-		go func() {
-			n, err := client.GetGameNodesForZone(*gameID, zoneID)
-			candCh <- candResult{n, err}
-		}()
-		if mhMaxLinks > 0 && zoneID > 0 {
-			go func() {
-				plan, err := client.PlanMultiHopLinks(*gameID, zoneID, mhMaxLinks)
-				if err != nil {
-					fmt.Printf("Multi-hop unavailable, using single relay: %v\n", err)
-				}
-				mhCh <- plan
-			}()
-		} else {
-			mhCh <- nil
-		}
-
-		var mhPlan *api.MultiHopPlan
-		select {
-		case mhPlan = <-mhCh:
-		case <-time.After(15 * time.Second):
-			fmt.Println("Multi-hop planning timed out, using single relay")
-		}
-
-		candRes := <-candCh
-		candidateNodes, candidateErr := candRes.nodes, candRes.err
-
-		nodePort := 9993
-		groupIDStr := "320"
-		if *nodeIP == "" && mhPlan != nil && len(mhPlan.Links) > 0 {
-			fmt.Printf("Multi-hop active (%d links); skipping single-relay UDP benchmark.\n", len(mhPlan.Links))
-			if candidateErr == nil && len(candidateNodes) > 0 {
-				*nodeIP = candidateNodes[0].NodeIP
-				nodePort = candidateNodes[0].Port
-				if candidateNodes[0].GroupID > 0 {
-					groupIDStr = fmt.Sprintf("%d", candidateNodes[0].GroupID)
-				}
-			}
-		} else if *nodeIP == "" {
-			var bestNode *model.NodeItem
-			var rtt time.Duration
-			var nodeErr error
-
-			if zoneID > 0 {
-				fmt.Printf("Benchmarking lowest latency relay node for Game ID %d, Zone ID %d...\n", *gameID, zoneID)
-				bestNode, rtt, nodeErr = client.SelectOptimalNodeForZone(*gameID, zoneID)
-				if nodeErr != nil {
-					fmt.Printf("Zone node benchmark warning: %v, falling back to global\n", nodeErr)
-					bestNode, rtt, nodeErr = client.SelectOptimalNode(*gameID)
-				}
-			} else {
-				fmt.Printf("Benchmarking lowest latency relay node for Game ID %d...\n", *gameID)
-				bestNode, rtt, nodeErr = client.SelectOptimalNode(*gameID)
-			}
-
-			if nodeErr != nil {
-				fmt.Printf("Node benchmark warning: %v\n", nodeErr)
-			} else {
-				*nodeIP = bestNode.NodeIP
-				nodePort = bestNode.Port
-				if bestNode.GroupID > 0 {
-					groupIDStr = fmt.Sprintf("%d", bestNode.GroupID)
-				}
-				fmt.Printf("Selected optimal node: %s (%s:%d) [RTT: %v]\n", bestNode.NodeName, bestNode.NodeIP, bestNode.Port, rtt)
-			}
-		} else {
-			fmt.Printf("Target relay node: %s\n", *nodeIP)
-		}
-
-		if *nodeIP == "" {
-			*nodeIP = "43.153.212.197"
-		}
-
-		var bypassCIDRs []string
-		if candidateErr == nil {
-			for _, cn := range candidateNodes {
-				if cn.NodeIP != "" && cn.NodeIP != *nodeIP {
-					bypassCIDRs = append(bypassCIDRs, cn.NodeIP+"/32")
-				}
-			}
-		}
-		if mhPlan != nil {
-			for i, n := range mhPlan.Chosen {
-				fmt.Printf("Multi-hop link %d: entry %s, %d hops, %s -> %s, est. %.1f ms\n",
-					i+1, n.PublicIP, len(n.Path), n.LinkStart, n.LinkEnd, n.Delay)
-			}
-			for _, ip := range mhPlan.BypassIPs {
-				if ip != *nodeIP {
-					bypassCIDRs = append(bypassCIDRs, ip+"/32")
-				}
-			}
-		}
-
-		cleanupBypass, routeErr := tunnel.SetupBypassRoutes(*nodeIP, bypassCIDRs)
-		bypassOK := (routeErr == nil)
-		if routeErr != nil {
-			fmt.Printf("Warning setting bypass routes: %v\n", routeErr)
-		} else {
-			defer cleanupBypass()
-		}
-
-		fmt.Printf("Fetching acceleration credentials for Game ID %d, Zone ID %d...\n", *gameID, zoneID)
-		accountName := session.Account
-		plainPwd := "tposwy"
-		zoneFlag := "sg"
-
-		acctRes := <-acctCh
-		acctDetail, detailErr := acctRes.detail, acctRes.err
-		if detailErr != nil {
-			fmt.Printf("Warning: GetAcctDetailAll failed (%v), using default credentials\n", detailErr)
-		} else {
-			if acctDetail.Auth.AccountName != "" {
-				accountName = acctDetail.Auth.AccountName
-			}
-			if acctDetail.SelectAcctFlag != "" {
-				zoneFlag = acctDetail.SelectAcctFlag
-			}
-			decrypted, decErr := api.DecryptAcctPassword(session.UID, acctDetail.Auth.AccountPwd)
-			if decErr != nil {
-				fmt.Printf("Warning: DecryptAcctPassword failed (%v), fallback to default\n", decErr)
-			} else if decrypted != "" {
-				plainPwd = decrypted
-			}
-		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
 
 		fmt.Printf("Initializing LagoFast tunnel on %s for Game ID %d...\n", *tunName, *gameID)
-		dev, err := tunnel.OpenTun(*tunName, tunnel.DefaultMTU)
+		active, err := booster.Start(ctx, booster.Options{
+			Client:           client,
+			Session:          session,
+			GameID:           *gameID,
+			ZoneID:           *zoneIDFlag,
+			NodeIP:           *nodeIP,
+			TunName:          *tunName,
+			MTU:              *mtu,
+			MultiHopMaxLinks: mhMaxLinks,
+			KCP:              *kcp,
+			Capture:          captureMode,
+			GameNames:        gameNames,
+			GamePaths:        gamePaths,
+			Logf:             func(format string, args ...any) { fmt.Printf(format, args...) },
+		})
 		if err != nil {
-			fmt.Printf("Failed to open TUN device: %v (Note: requires root/CAP_NET_ADMIN)\n", err)
-			return
-		}
-		defer dev.Close()
-
-		var acctCustom map[string]interface{}
-		if acctDetail != nil {
-			acctCustom = acctDetail.CustomConfig
-		}
-		gameConfig := tunnel.BuildGameConfig(acctCustom, *kcp)
-
-		tunnelConfig := map[string]interface{}{
-			"server": map[string]interface{}{
-				"address": *nodeIP,
-				"port":    nodePort,
-			},
-			"client": map[string]interface{}{
-				"protocol":    "UDP",
-				"group_id":    groupIDStr,
-				"login_token": session.Token,
-				"username":    accountName,
-				"password":    plainPwd,
-				"client_type": 20,
-				"eventId":     12345678,
-				"sn":          "c7a544b6-7917-488b-b892-06b297b1028b",
-				"mode":        1,
-				"serverid":    zoneID,
-				"product_line": map[string]interface{}{
-					"type":    "lagofast-android",
-					"version": "2.2.0.0",
-				},
-				"select_zone_flag":   zoneFlag,
-				"sessionSize":        0,
-				"enableSpeedCounter": false,
-				"ping_full_link":     false,
-				"enableLwip":         true,
-				"network_way":        "WIFI",
-				"enableFineDivert":   false,
-				"tunId":              *tunName,
-			},
-			"gameinfo": map[string]interface{}{
-				"game_id": *gameID,
-			},
-			"divert": map[string]interface{}{
-				"confVersion": "1.0",
-				"apiVersion":  "1.0",
-				"dns": map[string]interface{}{
-					"defaultOutTag": "direct",
-					"servers": []map[string]interface{}{
-						{"outTag": "direct", "domains": []string{"*"}},
-					},
-				},
-				"routing": map[string]interface{}{
-					"defaultOutTag": zoneFlag,
-					"rules":         []interface{}{},
-				},
-			},
-			"customProfile": map[string]interface{}{
-				"qyproxy_config": map[string]interface{}{
-					"game_area": zoneFlag,
-				},
-				"qyproxy_game_config": gameConfig,
-			},
-		}
-		if mhPlan != nil && len(mhPlan.Links) > 0 {
-			tunnelConfig["multiLink"] = mhPlan.Links
-		}
-
-		cfgBytes, _ := json.Marshal(tunnelConfig)
-		fmt.Printf("Initializing QyProxy tunnel engine...\n")
-		if err := tunnel.DefaultEngine.Init(""); err != nil {
-			fmt.Printf("Engine initialization failed: %v\n", err)
-			return
-		}
-		fmt.Printf("Starting QyProxy tunnel engine...\n")
-		if err := tunnel.DefaultEngine.Start(string(cfgBytes), int(dev.File.Fd())); err != nil {
-			fmt.Printf("Failed to start QyProxy engine: %v\n", err)
-			return
-		}
-		defer tunnel.DefaultEngine.Stop()
-
-		localIP := net.ParseIP("10.10.10.2")
-		mask := net.CIDRMask(24, 32)
-		if err := dev.SetIP(localIP, mask); err != nil {
-			fmt.Printf("Warning: failed to configure IP on %s: %v\n", dev.Name, err)
-		}
-
-		subnetRes := <-subnetCh
-		if subnetRes.err != nil {
-			fmt.Printf("Warning: dynamic routing subnets lookup failed: %v\n", subnetRes.err)
-		} else if len(subnetRes.cidrs) > 0 {
-			excludeIP := *nodeIP
-			if bypassOK {
-				excludeIP = ""
+			if ctx.Err() != nil {
+				fmt.Println("\nCancelled.")
+				return
 			}
-			activeCIDRs, cleanupTunRoutes := tunnel.SetupTunRoutes(dev.Name, excludeIP, subnetRes.cidrs)
-			defer cleanupTunRoutes()
-			if err := tunnel.WriteActiveSubnets("", activeCIDRs); err == nil {
-				defer tunnel.RemoveActiveSubnets("")
-			}
-			fmt.Printf("Configured %d dynamic game routing subnets on %s.\n", len(activeCIDRs), dev.Name)
+			fmt.Printf("Failed to start LagoFast tunnel: %v\n", err)
+			os.Exit(1)
 		}
+		defer active.Close()
 
-		fmt.Printf("✓ QyProxy tunnel active on %s (IP: 10.10.10.2/24)\n", dev.Name)
+		info := active.Info()
+		fmt.Printf("✓ QyProxy tunnel active on %s (IP: %s/%d, MTU: %d, Routes: %d)\n",
+			info.TunName, info.TunIP, info.PrefixLen, info.MTU, info.RouteCount)
+		fmt.Printf("Relay:      %s (%s:%d)\n", info.NodeName, info.NodeIP, info.NodePort)
+		if info.MultiHopSummary != "" {
+			fmt.Printf("Multi-hop:  %s\n", info.MultiHopSummary)
+		}
+		printCaptureBanner(info)
 		fmt.Println("LagoFast GPN connected. Press Ctrl+C to terminate.")
 
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-		<-sig
-		fmt.Println("\nStopping tunnel...")
+		select {
+		case <-ctx.Done():
+			fmt.Println("\nStopping tunnel...")
+		case derr := <-active.Done():
+			if derr != nil {
+				fmt.Printf("\nTunnel worker stopped: %v\n", derr)
+			}
+		}
 
 	case "status":
 		if session == nil {
 			fmt.Println("No active session found. Please run 'lagofast login'.")
+			printTunStatus()
 			os.Exit(1)
 		}
 		// Ask the backend: the session file alone says nothing about whether
@@ -521,10 +313,12 @@ func main() {
 		if verr != nil {
 			if api.IsUnauthorized(verr) {
 				fmt.Printf("Session:      EXPIRED or revoked (account %s). Run 'lagofast login'.\n", session.Account)
+				printTunStatus()
 				os.Exit(1)
 			}
 			fmt.Printf("Session:      UNKNOWN - could not reach LagoFast (%v)\n", verr)
 			fmt.Printf("Saved for:    %s (UID %s), not verified now\n", session.Account, session.UID)
+			printTunStatus()
 			os.Exit(2)
 		}
 		fmt.Println("Session:      valid (confirmed by LagoFast just now)")
@@ -557,6 +351,7 @@ func main() {
 		if live.UID != session.UID {
 			fmt.Printf("Warning: saved UID %s differs from the server's %s; run 'lagofast login' again.\n", session.UID, live.UID)
 		}
+		printTunStatus()
 
 	case "logout":
 		os.Remove(model.GetConfigPath())
@@ -565,8 +360,27 @@ func main() {
 	case "nm-add":
 		nmAddCmd := flag.NewFlagSet("nm-add", flag.ExitOnError)
 		gameID := nmAddCmd.Int("g", 54758, "Game ID")
+		zoneID := nmAddCmd.Int("z", 0, "Zone ID (optional)")
+		nodeIP := nmAddCmd.String("node", "", "Optional explicit node IP")
+		multiHop := nmAddCmd.String("multihop", "2", "Multi-hop setting: 2, 1, or off")
+		kcp := nmAddCmd.Bool("kcp", true, "Enable QyProxy KCP tunnel with adaptive packet duplication")
+		captureFlag := nmAddCmd.String("capture", "game", "Capture scope: game (only game processes) or all")
+		var gameNames, gamePaths stringList
+		nmAddCmd.Var(&gameNames, "game-name", "Extra executable name to capture (repeatable)")
+		nmAddCmd.Var(&gamePaths, "game-path", "Game executable or launch script to capture (repeatable)")
 		conName := nmAddCmd.String("n", "", "Connection name (default: LagoFast-WWM)")
 		nmAddCmd.Parse(os.Args[2:])
+
+		if _, err := booster.ParseCaptureMode(*captureFlag); err != nil {
+			fmt.Printf("Error: %v\n", err)
+			return
+		}
+		for _, v := range append(append([]string(nil), gameNames...), gamePaths...) {
+			if strings.ContainsAny(v, ",;") {
+				fmt.Printf("Error: %q contains ',' or ';', which NetworkManager vpn.data cannot carry.\n", v)
+				return
+			}
+		}
 
 		targetName := *conName
 		if targetName == "" {
@@ -578,38 +392,56 @@ func main() {
 		}
 
 		fmt.Printf("Configuring NetworkManager connection '%s' (Game ID: %d)...\n", targetName, *gameID)
-		vpnData := fmt.Sprintf("game_id=%d", *gameID)
-
-		routeList, err := client.GetGameRoutingSubnets(*gameID, 0)
-		if err != nil {
-			routeList = nil
+		vpnParts := []string{fmt.Sprintf("game_id=%d", *gameID)}
+		if *zoneID > 0 {
+			vpnParts = append(vpnParts, fmt.Sprintf("zone_id=%d", *zoneID))
 		}
-		seenRoutes := make(map[string]bool)
-		var combinedRoutes []string
-		for _, r := range routeList {
-			if !seenRoutes[r] {
-				seenRoutes[r] = true
-				combinedRoutes = append(combinedRoutes, r)
-			}
+		if n := strings.TrimSpace(*nodeIP); n != "" {
+			vpnParts = append(vpnParts, fmt.Sprintf("node_ip=%s", n))
 		}
-		gameRoutes := strings.Join(combinedRoutes, ", ")
-		fmt.Printf("Configured %d dynamic routing subnets from LagoFast REST API.\n", len(combinedRoutes))
+		if mh := strings.TrimSpace(*multiHop); mh != "" && mh != "2" {
+			vpnParts = append(vpnParts, fmt.Sprintf("multihop=%s", mh))
+		}
+		if !*kcp {
+			vpnParts = append(vpnParts, "kcp=off")
+		}
+		vpnParts = append(vpnParts, fmt.Sprintf("capture=%s", strings.ToLower(strings.TrimSpace(*captureFlag))))
+		if len(gameNames) > 0 {
+			vpnParts = append(vpnParts, fmt.Sprintf("game_names=%s", strings.Join(gameNames, ";")))
+		}
+		if len(gamePaths) > 0 {
+			vpnParts = append(vpnParts, fmt.Sprintf("game_paths=%s", strings.Join(gamePaths, ";")))
+		}
+		vpnData := strings.Join(vpnParts, ", ")
 
 		checkCmd := exec.Command("nmcli", "connection", "show", targetName)
 		if err := checkCmd.Run(); err != nil {
-			addCmd := exec.Command("nmcli", "connection", "add", "type", "vpn", "vpn-type", "lagofast", "con-name", targetName, "vpn.data", vpnData, "ipv4.never-default", "yes", "ipv4.routes", gameRoutes, "connection.autoconnect", "no")
+			addCmd := exec.Command("nmcli", "connection", "add",
+				"type", "vpn",
+				"vpn-type", "lagofast",
+				"con-name", targetName,
+				"vpn.data", vpnData,
+				"ipv4.never-default", "yes",
+				"connection.autoconnect", "no",
+			)
 			if err := addCmd.Run(); err != nil {
 				fmt.Printf("Failed to add connection: %v\n", err)
 				return
 			}
-			fmt.Printf("✓ Successfully created connection '%s' in NetworkManager with game subnets.\n", targetName)
+			fmt.Printf("✓ Successfully created connection '%s' in NetworkManager (dynamic runtime routing).\n", targetName)
 		} else {
-			modCmd := exec.Command("nmcli", "connection", "modify", targetName, "vpn.data", vpnData, "ipv4.never-default", "yes", "ipv4.routes", gameRoutes, "connection.autoconnect", "no")
+			modCmd := exec.Command("nmcli", "connection", "modify",
+				targetName,
+				"vpn.data", vpnData,
+				"ipv4.never-default", "yes",
+				"ipv4.routes", "",
+				"connection.autoconnect", "no",
+			)
 			if err := modCmd.Run(); err != nil {
 				fmt.Printf("Failed to update connection: %v\n", err)
 				return
 			}
-			fmt.Printf("✓ Updated existing NetworkManager connection '%s' with game subnets.\n", targetName)
+			fmt.Printf("✓ Updated existing NetworkManager connection '%s' (cleared static routes).\n", targetName)
 		}
 		fmt.Printf("You can now connect and disconnect from your desktop system tray, or via CLI:\n  nmcli connection up %q\n  nmcli connection down %q\n", targetName, targetName)
 

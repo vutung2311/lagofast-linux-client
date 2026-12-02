@@ -8,6 +8,7 @@ url="https://github.com/lagofast/lagofast-vpn"
 license=('custom')
 depends=('glibc' 'networkmanager' 'libcap')
 optdepends=(
+  'nftables: per-process game-only traffic capture'
   'plasma-nm: KDE Plasma desktop tray and VPN settings UI integration'
   'qt6-base: Qt6 plugin runtime'
 )

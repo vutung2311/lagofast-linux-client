@@ -14,6 +14,8 @@ const Version = "1.0.0"
 func main() {
 	showVersion := flag.Bool("version", false, "Show version and exit")
 	debug := flag.Bool("debug", false, "Enable verbose debug logging")
+	busName := flag.String("bus-name", nm.DBusService, "D-Bus service name to register")
+	persist := flag.Bool("persist", false, "Keep service running after VPN disconnects (when engine was not started)")
 	flag.Parse()
 
 	if *showVersion {
@@ -28,7 +30,7 @@ func main() {
 		log.Println("Debug logging enabled")
 	}
 
-	service, err := nm.NewPluginService()
+	service, err := nm.NewPluginService(*busName, *persist)
 	if err != nil {
 		log.Fatalf("Fatal: failed to initialize NetworkManager plugin service: %v", err)
 	}

@@ -56,17 +56,16 @@ flowchart TD
 ## 2. Component Details
 
 ### A. D-Bus NetworkManager Plugin (`nm-lagofast-service`)
-- **Location:** [`cmd/nm-lagofast-service/`](file:///home/tung/Git/lagofast_vpn/cmd/nm-lagofast-service), [`pkg/nm/service.go`](file:///home/tung/Git/lagofast_vpn/pkg/nm/service.go)
-- **Role:** Implements the `org.freedesktop.NetworkManager.VPN.Plugin` D-Bus specification.
+- **Location:** [`cmd/nm-lagofast-service/`](file:///home/tung/Git/lagofast_vpn/cmd/nm-lagofast-service), [`pkg/nm/service.go`](file:///home/tung/Git/lagofast_vpn/pkg/nm/service.go), [`pkg/booster/`](file:///home/tung/Git/lagofast_vpn/pkg/booster), [`plasma-plugin/`](file:///home/tung/Git/lagofast_vpn/plasma-plugin)
+- **Role:** Implements the `org.freedesktop.NetworkManager.VPN.Plugin` D-Bus specification (async `Connect`, `Properties`, `Introspectable`, `Config` + `Ip4Config` with `preserve-routes`) and delegates tunnel orchestration to `pkg/booster`. The KDE Plasma 6 UI plugin exposes editable `vpn.data` fields (`game_id`, `zone_id`, `node_ip`, `multihop`, `kcp`, `capture`, `game_names`, `game_paths`) and live `lagofast0`/session status.
 - **Workflow:**
   1. Authenticates using existing saved sessions or connection credentials.
-  2. If `node_ip` is omitted or set to `"auto"`, runs the multi-probe benchmark across all nodes in the target `zone_id`.
-  3. Proactively creates `/32` bypass routes via the default gateway for all candidate nodes in the zone.
-  4. Queries the LagoFast REST API for acceleration credentials (`acct_detail_all`) and dynamic game routing subnets (`client_start_line`).
-  5. Dynamically filters out any CIDR that contains the selected relay node IP to eliminate routing loops.
-  6. Configures the TUN interface (`lagofast0`) with IP `10.10.10.2/24` and gateway `10.10.10.1`.
-  7. Initializes the `libQyProxy.so` tunnel engine passing the TUN file descriptor.
-  8. Emits `Ip4Config` D-Bus signals so NetworkManager populates kernel routes.
+  2. If `node_ip` is omitted or set to `"auto"`, runs multi-hop planning (`PlanMultiHopLinks`) and falls back to the UDP stability benchmark (`SelectOptimalNodeForZone`).
+  3. Installs `/32` bypass routes via `/proc/net/route`'s lowest-metric default gateway (`ip -batch` with `quickack 1`) for candidate relays and multi-hop entries.
+  4. Queries `acct_detail_all` for acceleration credentials and `client_start_line` / zone ping IPs for dynamic game routing subnets.
+  5. Configures `lagofast0` (`10.10.10.2/24`, MTU `1500`, `txqueuelen=128`) and initializes `libQyProxy.so`, applying `SO_BINDTODEVICE`, `SO_MARK` (`0x4c46`), `TCP_NODELAY`, `TCP_QUICKACK`, `TCP_CONGESTION=bbr`, `TCP_NOTSENT_LOWAT=8192`, `TCP_THIN_LINEAR_TIMEOUTS=1`, `TCP_USER_TIMEOUT=8000`, DSCP EF (`0xb8`), and `SO_PRIORITY=6` in `my_socket_protect`.
+  6. In `capture=game` mode (when executable names/paths are configured, e.g., `wwm.exe` for `54758`), [`pkg/procscope`](file:///home/tung/Git/lagofast_vpn/pkg/procscope) moves matched game processes + `wineserver` into `lagofast.slice` transient systemd scopes, and [`pkg/tunnel/scope.go`](file:///home/tung/Git/lagofast_vpn/pkg/tunnel/scope.go) marks `socket cgroupv2` packets to game CIDRs (`0x4c47`) for policy table `0x4c47` (`rp_filter=2`); otherwise routes install into the main table (`capture=all`).
+  7. Emits `Config` and `Ip4Config` (`preserve-routes: true`) on D-Bus so NetworkManager tracks the device without overwriting daemon-managed routes.
 
 ### B. Core REST API Client (`pkg/api/client.go`)
 - **Location:** [`pkg/api/client.go`](file:///home/tung/Git/lagofast_vpn/pkg/api/client.go)
