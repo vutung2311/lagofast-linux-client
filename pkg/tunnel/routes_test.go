@@ -4,10 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
-func TestParseDefaultGateway(t *testing.T) {
+func TestParseDefaultGatewayFromProc(t *testing.T) {
+	header := "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
 	tests := []struct {
 		name    string
 		in      string
@@ -17,19 +19,22 @@ func TestParseDefaultGateway(t *testing.T) {
 	}{
 		{
 			name:    "standard single default",
-			in:      "default via 192.168.88.1 dev wlan0 proto dhcp src 192.168.88.17 metric 600\n",
+			in:      header + "wlan0\t00000000\t0158A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
 			wantGW:  "192.168.88.1",
 			wantDev: "wlan0",
 		},
 		{
-			name:    "skips gateway-less tunnel default route on first line",
-			in:      "default dev wt0 scope link\ndefault via 192.168.88.1 dev wlan0 metric 600\n",
-			wantGW:  "192.168.88.1",
-			wantDev: "wlan0",
+			name: "skips gateway-less tunnel route and picks lowest metric",
+			in: header +
+				"wt0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n" +
+				"wlan0\t00000000\t0158A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n" +
+				"eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n",
+			wantGW:  "192.168.1.1",
+			wantDev: "eth0",
 		},
 		{
 			name:    "no usable default route",
-			in:      "default dev wt0 scope link\n",
+			in:      header + "wt0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n",
 			wantErr: true,
 		},
 		{
@@ -41,7 +46,7 @@ func TestParseDefaultGateway(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gw, dev, err := parseDefaultGateway(tc.in)
+			gw, dev, err := ParseDefaultGatewayFromProc(strings.NewReader(tc.in))
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got gw=%q dev=%q", gw, dev)
@@ -61,11 +66,45 @@ func TestParseDefaultGateway(t *testing.T) {
 func TestRouteBatch(t *testing.T) {
 	got := RouteBatch("replace", []string{"150.109.94.71/32", "bad", "43.153.212.197/32"}, "192.168.88.1", "wlan0")
 	want := []string{
-		"route replace 150.109.94.71/32 via 192.168.88.1 dev wlan0",
-		"route replace 43.153.212.197/32 via 192.168.88.1 dev wlan0",
+		"route replace 150.109.94.71/32 via 192.168.88.1 dev wlan0 quickack 1",
+		"route replace 43.153.212.197/32 via 192.168.88.1 dev wlan0 quickack 1",
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %q, want %q", got, want)
+		t.Fatalf("replace got %q, want %q", got, want)
+	}
+
+	gotDel := RouteBatch("del", []string{"150.109.94.71/32"}, "192.168.88.1", "wlan0")
+	wantDel := []string{
+		"route del 150.109.94.71/32 via 192.168.88.1 dev wlan0",
+	}
+	if !reflect.DeepEqual(gotDel, wantDel) {
+		t.Fatalf("del got %q, want %q", gotDel, wantDel)
+	}
+}
+
+func TestTunRouteBatch(t *testing.T) {
+	gotMain := TunRouteBatch("replace", "lagofast0", 0, []string{"47.84.0.0/16", "bad"})
+	wantMain := []string{"route replace 47.84.0.0/16 dev lagofast0 metric 50 quickack 1"}
+	if !reflect.DeepEqual(gotMain, wantMain) {
+		t.Fatalf("main replace got %q, want %q", gotMain, wantMain)
+	}
+
+	gotMainDel := TunRouteBatch("del", "lagofast0", 0, []string{"47.84.0.0/16"})
+	wantMainDel := []string{"route del 47.84.0.0/16 dev lagofast0 metric 50"}
+	if !reflect.DeepEqual(gotMainDel, wantMainDel) {
+		t.Fatalf("main del got %q, want %q", gotMainDel, wantMainDel)
+	}
+
+	gotPolicy := TunRouteBatch("replace", "lagofast0", ScopeRouteTable, []string{"47.84.0.0/16"})
+	wantPolicy := []string{"route replace 47.84.0.0/16 dev lagofast0 table 19527 quickack 1"}
+	if !reflect.DeepEqual(gotPolicy, wantPolicy) {
+		t.Fatalf("policy replace got %q, want %q", gotPolicy, wantPolicy)
+	}
+
+	gotPolicyDel := TunRouteBatch("del", "lagofast0", ScopeRouteTable, []string{"47.84.0.0/16"})
+	wantPolicyDel := []string{"route del 47.84.0.0/16 dev lagofast0 table 19527"}
+	if !reflect.DeepEqual(gotPolicyDel, wantPolicyDel) {
+		t.Fatalf("policy del got %q, want %q", gotPolicyDel, wantPolicyDel)
 	}
 }
 

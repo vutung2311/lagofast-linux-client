@@ -1,12 +1,17 @@
 package tunnel
 
 import (
+	"bufio"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -14,35 +19,74 @@ import (
 // LD_PRELOAD game sockets know the active game's dynamic CIDRs.
 const DefaultSubnetsFile = "/run/lagofast/subnets"
 
-// DefaultGateway returns the default IPv4 gateway IP and outgoing interface.
+// DefaultGateway returns the default IPv4 gateway IP and outgoing interface
+// by reading /proc/net/route directly (choosing the lowest-metric UP+GATEWAY route).
 func DefaultGateway() (gw, dev string, err error) {
-	out, err := exec.Command("ip", "route", "show", "default").Output()
+	f, err := os.Open("/proc/net/route")
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("open /proc/net/route: %w", err)
 	}
-	return parseDefaultGateway(string(out))
+	defer f.Close()
+	return ParseDefaultGatewayFromProc(f)
 }
 
-// parseDefaultGateway parses `ip route show default` line by line so a
-// gateway-less default route (e.g. `default dev wt0`) never gets its dev paired
-// with a gateway from a subsequent line.
-func parseDefaultGateway(out string) (gw, dev string, err error) {
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		var lineGW, lineDev string
-		for i := 0; i < len(fields)-1; i++ {
-			if fields[i] == "via" && lineGW == "" {
-				lineGW = fields[i+1]
-			}
-			if fields[i] == "dev" && lineDev == "" {
-				lineDev = fields[i+1]
+// ParseDefaultGatewayFromProc parses /proc/net/route content and returns the
+// lowest-metric default IPv4 gateway IP and interface name.
+func ParseDefaultGatewayFromProc(r io.Reader) (gw, dev string, err error) {
+	scanner := bufio.NewScanner(r)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return "", "", fmt.Errorf("read /proc/net/route header: %w", err)
+		}
+		return "", "", errors.New("empty /proc/net/route")
+	}
+
+	const rtfUpGateway = 0x3
+	var (
+		bestGW     string
+		bestDev    string
+		bestMetric uint64
+		found      bool
+	)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 4 {
+			continue
+		}
+		if fields[1] != "00000000" {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 32)
+		if err != nil || (flags&rtfUpGateway) != rtfUpGateway {
+			continue
+		}
+		gwVal, err := strconv.ParseUint(fields[2], 16, 32)
+		if err != nil || gwVal == 0 {
+			continue
+		}
+		var metric uint64
+		if len(fields) >= 7 {
+			m, err := strconv.ParseUint(fields[6], 10, 32)
+			if err == nil {
+				metric = m
 			}
 		}
-		if lineGW != "" && lineDev != "" {
-			return lineGW, lineDev, nil
+		if !found || metric < bestMetric {
+			ip := make(net.IP, net.IPv4len)
+			binary.LittleEndian.PutUint32(ip, uint32(gwVal))
+			bestGW = ip.String()
+			bestDev = fields[0]
+			bestMetric = metric
+			found = true
 		}
 	}
-	return "", "", fmt.Errorf("unable to determine default gateway")
+	if err := scanner.Err(); err != nil {
+		return "", "", fmt.Errorf("scan /proc/net/route: %w", err)
+	}
+	if !found {
+		return "", "", errors.New("unable to determine default gateway")
+	}
+	return bestGW, bestDev, nil
 }
 
 // SetupBypassRoutes installs /32 host routes for nodeIP and bypassCIDRs via the
@@ -64,9 +108,7 @@ func SetupBypassRoutes(nodeIP string, bypassCIDRs []string) (func(), error) {
 	return cleanup, nil
 }
 
-// SetupTunRoutes installs on-link split-tunnel routes on tunDev for all valid
-// cidrs that do not contain nodeIP. Returns the installed CIDRs and a cleanup function.
-func SetupTunRoutes(tunDev, nodeIP string, cidrs []string) ([]string, func()) {
+func filterValidTunCIDRs(nodeIP string, cidrs []string) []string {
 	nodeIPParsed := net.ParseIP(nodeIP)
 	var valid []string
 	seen := make(map[string]bool, len(cidrs))
@@ -75,7 +117,7 @@ func SetupTunRoutes(tunDev, nodeIP string, cidrs []string) ([]string, func()) {
 			continue
 		}
 		_, ipnet, err := net.ParseCIDR(cidr)
-		if err != nil {
+		if err != nil || ipnet == nil || ipnet.IP.To4() == nil {
 			continue
 		}
 		if nodeIPParsed != nil && ipnet.Contains(nodeIPParsed) {
@@ -84,20 +126,82 @@ func SetupTunRoutes(tunDev, nodeIP string, cidrs []string) ([]string, func()) {
 		seen[cidr] = true
 		valid = append(valid, cidr)
 	}
+	return valid
+}
+
+// TunRouteBatch builds `ip -batch` lines for split-tunnel TUN routes.
+// When table > 0, routes target that policy routing table instead of main.
+// `quickack 1` is appended only on "replace" so deletions match clean specs.
+func TunRouteBatch(verb, tunDev string, table int, cidrs []string) []string {
+	lines := make([]string, 0, len(cidrs))
+	suffix := ""
+	if verb == "replace" {
+		suffix = " quickack 1"
+	}
+	for _, cidr := range cidrs {
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			continue
+		}
+		if table > 0 {
+			lines = append(lines, fmt.Sprintf("route %s %s dev %s table %d%s", verb, cidr, tunDev, table, suffix))
+		} else {
+			lines = append(lines, fmt.Sprintf("route %s %s dev %s metric 50%s", verb, cidr, tunDev, suffix))
+		}
+	}
+	return lines
+}
+
+// SetupTunRoutes installs on-link split-tunnel routes on tunDev for all valid
+// cidrs that do not contain nodeIP. Returns the installed CIDRs and a cleanup function.
+func SetupTunRoutes(tunDev, nodeIP string, cidrs []string) ([]string, func()) {
+	valid := filterValidTunCIDRs(nodeIP, cidrs)
 	if len(valid) == 0 {
 		return nil, func() {}
 	}
-	build := func(verb string) []string {
-		lines := make([]string, 0, len(valid))
-		for _, cidr := range valid {
-			lines = append(lines, fmt.Sprintf("route %s %s dev %s metric 50", verb, cidr, tunDev))
-		}
-		return lines
-	}
-	runIPBatch(build("replace"))
+	runIPBatch(TunRouteBatch("replace", tunDev, 0, valid))
 	return valid, func() {
-		runIPBatch(build("del"))
+		runIPBatch(TunRouteBatch("del", tunDev, 0, valid))
 	}
+}
+
+// PolicyRuleArgs returns the `ip rule` specification for fwmark policy routing.
+func PolicyRuleArgs(mark, table, priority int) []string {
+	return []string{
+		"fwmark", fmt.Sprintf("0x%x", uint32(mark)),
+		"lookup", strconv.Itoa(table),
+		"priority", strconv.Itoa(priority),
+	}
+}
+
+// SetupPolicyTunRoutes installs valid split-tunnel routes into policy routing
+// table and adds `ip rule fwmark <mark> lookup <table> priority <priority>`.
+func SetupPolicyTunRoutes(tunDev, nodeIP string, table, mark, priority int, cidrs []string) ([]string, func(), error) {
+	if table == 0 || mark == 0 {
+		return nil, func() {}, errors.New("tunnel: policy routes require non-zero table and mark")
+	}
+	valid := filterValidTunCIDRs(nodeIP, cidrs)
+	if len(valid) > 0 {
+		if err := runIPBatchErr(TunRouteBatch("replace", tunDev, table, valid)); err != nil {
+			return nil, func() {}, fmt.Errorf("install policy tun routes: %w", err)
+		}
+	}
+
+	spec := PolicyRuleArgs(mark, table, priority)
+	_ = exec.Command("ip", append([]string{"rule", "del"}, spec...)...).Run()
+	if out, err := exec.Command("ip", append([]string{"rule", "add"}, spec...)...).CombinedOutput(); err != nil {
+		if len(valid) > 0 {
+			runIPBatch(TunRouteBatch("del", tunDev, table, valid))
+		}
+		return nil, func() {}, fmt.Errorf("install policy rule: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	cleanup := func() {
+		_ = exec.Command("ip", append([]string{"rule", "del"}, spec...)...).Run()
+		if len(valid) > 0 {
+			runIPBatch(TunRouteBatch("del", tunDev, table, valid))
+		}
+	}
+	return valid, cleanup, nil
 }
 
 // RouteBatch builds `ip -batch` lines (no leading "ip") for one route verb.
@@ -106,25 +210,36 @@ func SetupTunRoutes(tunDev, nodeIP string, cidrs []string) ([]string, func()) {
 // otherwise silently skip every bypass route after it.
 func RouteBatch(verb string, cidrs []string, gw, dev string) []string {
 	lines := make([]string, 0, len(cidrs))
+	suffix := ""
+	if verb == "replace" {
+		suffix = " quickack 1"
+	}
 	for _, cidr := range cidrs {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
 			log.Printf("[LagoFast] Skipping invalid bypass route %q: %v", cidr, err)
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("route %s %s via %s dev %s", verb, cidr, gw, dev))
+		lines = append(lines, fmt.Sprintf("route %s %s via %s dev %s%s", verb, cidr, gw, dev, suffix))
 	}
 	return lines
 }
 
 func runIPBatch(lines []string) {
+	if err := runIPBatchErr(lines); err != nil {
+		log.Printf("[LagoFast] %v", err)
+	}
+}
+
+func runIPBatchErr(lines []string) error {
 	if len(lines) == 0 {
-		return
+		return nil
 	}
 	cmd := exec.Command("ip", "-force", "-batch", "-")
 	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		log.Printf("[LagoFast] ip -batch reported errors (%v): %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("ip -batch reported errors (%v): %s", err, strings.TrimSpace(string(out)))
 	}
+	return nil
 }
 
 // WriteActiveSubnets atomically writes the active game CIDRs (one per line) to
