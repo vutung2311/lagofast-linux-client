@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	DefaultTunName = "lagofast0"
-	DefaultMTU     = 1500
+	DefaultTunName    = "lagofast0"
+	DefaultMTU        = 1500
+	DefaultTxQueueLen = 128
 )
 
 type ifreq struct {
@@ -68,8 +69,8 @@ func OpenTun(name string, mtu int) (*Device, error) {
 		return nil, err
 	}
 
-	// Optimize transmit queue length for lower packet drop under gaming bursts
-	_ = dev.SetTxQueueLen(1000)
+	// Cap TUN txqueuelen to bound burst queueing latency for interactive UDP/KCP traffic.
+	_ = dev.SetTxQueueLen(DefaultTxQueueLen)
 
 	return dev, nil
 }

@@ -8,6 +8,12 @@ extern "C" {
 // Set the physical interface to bind protected tunnel sockets (e.g. "wlan0", "eth0").
 void qyproxy_set_bind_interface(const char* iface);
 
+// Set SO_MARK applied to protected tunnel sockets (0 disables marking).
+void qyproxy_set_bypass_mark(int mark);
+
+// Apply bind interface, bypass mark, low-latency TCP tuning, and DSCP/SO_PRIORITY QoS to fd.
+void qyproxy_protect_fd(int fd, int is_ipv6);
+
 // Initialize the QyProxy native bridge by loading liblog.so, libproxy.so, libqyproxy-lib.so.
 // If lib_dir is NULL or empty, default locations will be searched.
 // Returns 0 on success, or non-zero error code.

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <atomic>
 #include <cstring>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -114,6 +115,12 @@ static void my_event_cb(void* self, qy_event* ev) {
 
 static std::mutex g_bind_mu;
 static std::string g_bind_interface = "wlan0";
+static std::atomic<int> g_bypass_mark{0};
+
+static constexpr int kLowLatencyDSCP = 0xb8;
+static constexpr int kLowLatencyPriority = 6;
+static constexpr int kLowLatencyNotSentLowat = 8192;
+static constexpr int kLowLatencyUserTimeoutMs = 8000;
 
 void qyproxy_set_bind_interface(const char* iface) {
     std::lock_guard<std::mutex> lock(g_bind_mu);
@@ -122,29 +129,77 @@ void qyproxy_set_bind_interface(const char* iface) {
     }
 }
 
-static bool my_socket_protect(void* self, int fd, bool is_ipv6) {
-    if (fd >= 0) {
+void qyproxy_set_bypass_mark(int mark) {
+    g_bypass_mark.store(mark, std::memory_order_relaxed);
+}
+
+void qyproxy_protect_fd(int fd, int is_ipv6) {
+    if (fd < 0) {
+        return;
+    }
+    std::string bind_iface;
+    {
+        std::lock_guard<std::mutex> lock(g_bind_mu);
+        bind_iface = g_bind_interface;
+    }
+    if (!bind_iface.empty()) {
         struct ifreq ifr;
         memset(&ifr, 0, sizeof(ifr));
-        {
-            std::lock_guard<std::mutex> lock(g_bind_mu);
-            if (g_bind_interface.empty()) {
-                return true;
-            }
-            strncpy(ifr.ifr_name, g_bind_interface.c_str(), IFNAMSIZ - 1);
-        }
+        strncpy(ifr.ifr_name, bind_iface.c_str(), IFNAMSIZ - 1);
         if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, (void*)&ifr, sizeof(ifr)) < 0) {
             // Best-effort: /32 bypass routes still prevent routing loops.
         }
-        // Prevent libproxy from running dctcp over public internet hops (which
-        // collapses cwnd without end-to-end ECN). TCP_NODELAY doubles as a cheap
-        // stream-socket check: on UDP sockets it returns ENOPROTOOPT and we skip.
-        int one = 1;
-        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
-            setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
-            setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 4);
-        }
     }
+#ifdef SO_MARK
+    int mark = g_bypass_mark.load(std::memory_order_relaxed);
+    if (mark != 0) {
+        setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
+    }
+#endif
+    // Prevent libproxy from running dctcp over public internet hops (which
+    // collapses cwnd without end-to-end ECN). TCP_NODELAY doubles as a cheap
+    // stream-socket check: on UDP sockets it returns ENOPROTOOPT and we skip.
+    int one = 1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
+        setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+        setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 4);
+#ifdef TCP_NOTSENT_LOWAT
+        int lowat = kLowLatencyNotSentLowat;
+        setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+#endif
+#ifdef TCP_THIN_LINEAR_TIMEOUTS
+        setsockopt(fd, IPPROTO_TCP, TCP_THIN_LINEAR_TIMEOUTS, &one, sizeof(one));
+#endif
+#ifdef TCP_THIN_DUPACK
+        setsockopt(fd, IPPROTO_TCP, TCP_THIN_DUPACK, &one, sizeof(one));
+#endif
+#ifdef TCP_USER_TIMEOUT
+        int user_timeout = kLowLatencyUserTimeoutMs;
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
+#endif
+    }
+#ifdef IPV6_TCLASS
+    if (is_ipv6) {
+        int tclass = kLowLatencyDSCP;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tclass, sizeof(tclass));
+    } else
+#endif
+    {
+#ifdef IP_TOS
+        int tos = kLowLatencyDSCP;
+        setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#endif
+    }
+#ifdef SO_PRIORITY
+    // Apply after IP_TOS/IPV6_TCLASS because Linux resets sk_priority via rt_tos2priority on TOS changes.
+    // Deliberately omit SO_BUSY_POLL to avoid the ath12k Wi-Fi 7 DP_EXT_IRQ RX-stall bug.
+    int prio = kLowLatencyPriority;
+    setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
+#endif
+}
+
+static bool my_socket_protect(void* self, int fd, bool is_ipv6) {
+    qyproxy_protect_fd(fd, is_ipv6 ? 1 : 0);
     return true;
 }
 

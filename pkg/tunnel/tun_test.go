@@ -3,8 +3,16 @@ package tunnel
 import (
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestDefaultTxQueueLen(t *testing.T) {
+	if DefaultTxQueueLen != 128 {
+		t.Fatalf("DefaultTxQueueLen = %d, want 128", DefaultTxQueueLen)
+	}
+}
 
 func TestBytesTrimRight(t *testing.T) {
 	input := []byte{'l', 'a', 'g', 'o', '0', 0, 0, 0}
@@ -46,5 +54,10 @@ func TestOpenTun_AppliesMTU(t *testing.T) {
 	}
 	if iface.MTU != 1280 || dev.MTU != 1280 {
 		t.Fatalf("expected MTU 1280, kernel=%d struct=%d", iface.MTU, dev.MTU)
+	}
+	if raw, err := os.ReadFile(filepath.Join("/sys/class/net", dev.Name, "tx_queue_len")); err == nil {
+		if got := strings.TrimSpace(string(raw)); got != "128" {
+			t.Fatalf("expected tx_queue_len 128, got %q", got)
+		}
 	}
 }

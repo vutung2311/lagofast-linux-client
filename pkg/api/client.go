@@ -605,29 +605,120 @@ func durationMs(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)
 }
 
+func scoreNodeSamples(samples []time.Duration, totalProbes int) (medianRTT time.Duration, score float64, ok bool) {
+	if len(samples) == 0 || totalProbes < 1 {
+		return 0, 0, false
+	}
+	lossRate := float64(totalProbes-len(samples)) / float64(totalProbes)
+	if lossRate > 0.4 {
+		return 0, 0, false
+	}
+
+	sorted := append([]time.Duration(nil), samples...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	medianRTT = sorted[len(sorted)/2]
+	maxRTT := sorted[len(sorted)-1]
+
+	var jitterSum time.Duration
+	for _, s := range sorted {
+		diff := s - medianRTT
+		if diff < 0 {
+			diff = -diff
+		}
+		jitterSum += diff
+	}
+	jitter := jitterSum / time.Duration(len(sorted))
+
+	score = durationMs(medianRTT) + 2.5*durationMs(jitter) + 0.5*durationMs(maxRTT-medianRTT) + (lossRate * 150.0)
+	return medianRTT, score, true
+}
+
+func probeNodeUDP(ip string, port, count, maxConsecMisses, maxTotalMisses int, interval, timeout time.Duration) []time.Duration {
+	if port <= 0 {
+		port = 9993
+	}
+	if count < 1 {
+		return nil
+	}
+	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
+	conn, err := net.DialTimeout("udp", addr, timeout)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+
+	probe := []byte{0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}
+	var buf [64]byte
+	samples := make([]time.Duration, 0, count)
+	consecMisses := 0
+	totalMisses := 0
+
+	for p := 0; p < count; p++ {
+		if p > 0 && interval > 0 {
+			time.Sleep(interval)
+		}
+		if consecMisses > 0 {
+			// Drain any delayed packet from a prior timed-out probe before timing the next one.
+			_ = conn.SetReadDeadline(time.Now())
+			for {
+				if _, rerr := conn.Read(buf[:]); rerr != nil {
+					break
+				}
+			}
+		}
+		if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+			break
+		}
+		start := time.Now()
+		if _, err := conn.Write(probe); err != nil {
+			consecMisses++
+			totalMisses++
+			if (maxConsecMisses > 0 && consecMisses >= maxConsecMisses) || (maxTotalMisses > 0 && totalMisses >= maxTotalMisses) {
+				break
+			}
+			continue
+		}
+		n, err := conn.Read(buf[:])
+		if err != nil || n < 8 {
+			consecMisses++
+			totalMisses++
+			if (maxConsecMisses > 0 && consecMisses >= maxConsecMisses) || (maxTotalMisses > 0 && totalMisses >= maxTotalMisses) {
+				break
+			}
+			continue
+		}
+		rtt := time.Since(start)
+		if rtt > 0 {
+			samples = append(samples, rtt)
+			consecMisses = 0
+		}
+	}
+	return samples
+}
+
 func (c *Client) benchmarkNodes(nodes []model.NodeItem) (*model.NodeItem, time.Duration, error) {
 	if len(nodes) == 0 {
 		return nil, 0, fmt.Errorf("no candidate nodes found")
 	}
 
 	type nodeBenchmark struct {
-		node     model.NodeItem
-		minRTT   time.Duration
-		avgRTT   time.Duration
-		maxRTT   time.Duration
-		jitter   time.Duration
-		lossRate float64
-		score    float64
-		err      error
+		node      model.NodeItem
+		medianRTT time.Duration
+		score     float64
+		ok        bool
 	}
 
 	results := make(chan nodeBenchmark, len(nodes))
 	var wg sync.WaitGroup
 
 	sem := make(chan struct{}, 15)
-	probeCount := 6
-	probeInterval := 80 * time.Millisecond
-	probeTimeout := 500 * time.Millisecond
+	const (
+		probeCount      = 6
+		maxConsecMisses = 2
+		maxTotalMisses  = 3
+		probeInterval   = 80 * time.Millisecond
+		probeTimeout    = 500 * time.Millisecond
+	)
 
 	for _, n := range nodes {
 		wg.Add(1)
@@ -636,59 +727,13 @@ func (c *Client) benchmarkNodes(nodes []model.NodeItem) (*model.NodeItem, time.D
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			var samples []time.Duration
-			for p := 0; p < probeCount; p++ {
-				rtt, err := PingNode(node.NodeIP, node.Port, probeTimeout)
-				if err == nil && rtt > 0 {
-					samples = append(samples, rtt)
-				}
-				if p < probeCount-1 {
-					time.Sleep(probeInterval)
-				}
-			}
-
-			if len(samples) == 0 {
-				results <- nodeBenchmark{node: node, err: fmt.Errorf("all probes failed")}
-				return
-			}
-
-			var sum time.Duration
-			minR := samples[0]
-			maxR := samples[0]
-
-			for _, s := range samples {
-				sum += s
-				if s < minR {
-					minR = s
-				}
-				if s > maxR {
-					maxR = s
-				}
-			}
-
-			avgR := sum / time.Duration(len(samples))
-
-			var jitterSum time.Duration
-			for _, s := range samples {
-				diff := s - avgR
-				if diff < 0 {
-					diff = -diff
-				}
-				jitterSum += diff
-			}
-			jitter := jitterSum / time.Duration(len(samples))
-
-			lossRate := float64(probeCount-len(samples)) / float64(probeCount)
-			score := durationMs(avgR) + 2.5*durationMs(jitter) + (lossRate * 150.0)
-
+			samples := probeNodeUDP(node.NodeIP, node.Port, probeCount, maxConsecMisses, maxTotalMisses, probeInterval, probeTimeout)
+			med, score, ok := scoreNodeSamples(samples, probeCount)
 			results <- nodeBenchmark{
-				node:     node,
-				minRTT:   minR,
-				avgRTT:   avgR,
-				maxRTT:   maxR,
-				jitter:   jitter,
-				lossRate: lossRate,
-				score:    score,
+				node:      node,
+				medianRTT: med,
+				score:     score,
+				ok:        ok,
 			}
 		}(n)
 	}
@@ -698,7 +743,7 @@ func (c *Client) benchmarkNodes(nodes []model.NodeItem) (*model.NodeItem, time.D
 
 	var validNodes []nodeBenchmark
 	for res := range results {
-		if res.err != nil || res.lossRate > 0.4 {
+		if !res.ok {
 			continue
 		}
 		validNodes = append(validNodes, res)
@@ -710,11 +755,14 @@ func (c *Client) benchmarkNodes(nodes []model.NodeItem) (*model.NodeItem, time.D
 	}
 
 	sort.Slice(validNodes, func(i, j int) bool {
-		return validNodes[i].score < validNodes[j].score
+		if validNodes[i].score != validNodes[j].score {
+			return validNodes[i].score < validNodes[j].score
+		}
+		return validNodes[i].medianRTT < validNodes[j].medianRTT
 	})
 
 	best := validNodes[0]
-	return &best.node, best.avgRTT, nil
+	return &best.node, best.medianRTT, nil
 }
 
 // DecryptAcctPassword decrypts the AES-128-ECB encrypted password returned by acct_detail_all

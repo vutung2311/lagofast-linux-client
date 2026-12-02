@@ -190,11 +190,55 @@ int dup3(int oldfd, int newfd, int flags) {
     return ret;
 }
 
-static inline void configure_udp_buffers(int sockfd) {
+#define LOW_LATENCY_DSCP 0xb8
+#define LOW_LATENCY_PRIORITY 6
+#define LOW_LATENCY_NOTSENT_LOWAT 8192
+
+static inline void apply_low_latency_qos(int sockfd, int is_ipv6) {
+#ifdef IPV6_TCLASS
+    if (is_ipv6) {
+        int tclass = LOW_LATENCY_DSCP;
+        real_setsockopt(sockfd, IPPROTO_IPV6, IPV6_TCLASS, &tclass, sizeof(tclass));
+    } else
+#else
+    (void)is_ipv6;
+#endif
+    {
+#ifdef IP_TOS
+        int tos = LOW_LATENCY_DSCP;
+        real_setsockopt(sockfd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+#endif
+    }
+#ifdef SO_PRIORITY
+    /* Apply after IP_TOS/IPV6_TCLASS because Linux resets sk_priority on TOS updates. */
+    int prio = LOW_LATENCY_PRIORITY;
+    real_setsockopt(sockfd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
+#endif
+}
+
+static inline void configure_tcp_low_latency(int sockfd, int is_ipv6) {
+    int one = 1;
+    real_setsockopt(sockfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+    real_setsockopt(sockfd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 4);
+#ifdef TCP_NOTSENT_LOWAT
+    int lowat = LOW_LATENCY_NOTSENT_LOWAT;
+    real_setsockopt(sockfd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
+#endif
+#ifdef TCP_THIN_LINEAR_TIMEOUTS
+    real_setsockopt(sockfd, IPPROTO_TCP, TCP_THIN_LINEAR_TIMEOUTS, &one, sizeof(one));
+#endif
+#ifdef TCP_THIN_DUPACK
+    real_setsockopt(sockfd, IPPROTO_TCP, TCP_THIN_DUPACK, &one, sizeof(one));
+#endif
+    apply_low_latency_qos(sockfd, is_ipv6);
+}
+
+static inline void configure_udp_buffers(int sockfd, int is_ipv6) {
     int bufsize = 4 * 1024 * 1024;
     real_setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
     bufsize = 2 * 1024 * 1024;
     real_setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+    apply_low_latency_qos(sockfd, is_ipv6);
 }
 
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
@@ -209,10 +253,9 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
             /* TCP_NODELAY doubles as a cheap stream-socket probe: on UDP it fails
              * with ENOPROTOOPT and we expand the UDP socket buffers instead. */
             if (real_setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
-                real_setsockopt(sockfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
-                real_setsockopt(sockfd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 4);
+                configure_tcp_low_latency(sockfd, 0);
             } else if (port != 53) {
-                configure_udp_buffers(sockfd);
+                configure_udp_buffers(sockfd, 0);
             }
 
             int is_web_port = (port == 80 || port == 443 || port == 8080 || port == 8443 || port == 8000);
@@ -240,7 +283,7 @@ static inline void maybe_configure_udp(int sockfd, const struct sockaddr *dest, 
     if (real_setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, g_device, g_device_len) != 0) {
         return;
     }
-    configure_udp_buffers(sockfd);
+    configure_udp_buffers(sockfd, 0);
 
     fd_state_set(sockfd, FD_UDP_CONFIGURED);
 }

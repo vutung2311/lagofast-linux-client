@@ -40,6 +40,19 @@ func (e *Engine) SetBindInterface(iface string) {
 	C.qyproxy_set_bind_interface(cIface)
 }
 
+// SetBypassMark sets the SO_MARK applied to outbound sockets opened by QyProxy.
+func (e *Engine) SetBypassMark(mark int) {
+	C.qyproxy_set_bypass_mark(C.int(mark))
+}
+
+func protectSocketFD(fd int, isIPv6 bool) {
+	v6 := 0
+	if isIPv6 {
+		v6 = 1
+	}
+	C.qyproxy_protect_fd(C.int(fd), C.int(v6))
+}
+
 func (e *Engine) Init(libDir string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
