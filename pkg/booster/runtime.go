@@ -37,6 +37,8 @@ type Options struct {
 	MTU              int
 	MultiHopMaxLinks int // < 0 defaults to 2; 0 disables multi-hop
 	KCP              bool
+	KCPMode          tunnel.KCPMode
+	KCPTunnels       int
 	Capture          CaptureMode
 	GameNames        []string
 	GamePaths        []string
@@ -54,6 +56,8 @@ type TunnelInfo struct {
 	NodeRTT         time.Duration
 	MultiHopLinks   int
 	MultiHopSummary string
+	KCPMode         tunnel.KCPMode
+	KCPTunnels      int
 	TunName         string
 	TunIP           net.IP
 	PrefixLen       int
@@ -82,7 +86,24 @@ type TunnelConfigParams struct {
 	GameID      int
 	AcctCustom  map[string]interface{}
 	KCP         bool
+	KCPMode     tunnel.KCPMode
+	KCPTunnels  int
 	MultiLinks  []map[string]interface{}
+}
+
+func resolveKCPConfig(mode tunnel.KCPMode, enabled bool, tunnels int) tunnel.KCPConfig {
+	resolved := mode
+	if strings.TrimSpace(string(resolved)) == "" {
+		if enabled {
+			resolved = tunnel.KCPModeAuto
+		} else {
+			resolved = tunnel.KCPModeOff
+		}
+	}
+	return tunnel.KCPConfig{
+		Mode:        resolved,
+		TunnelCount: tunnels,
+	}.Normalize()
 }
 
 // BuildBanner returns a human-readable summary string for NetworkManager UI banners.
@@ -115,7 +136,7 @@ func BuildTunnelConfig(p TunnelConfigParams) map[string]interface{} {
 		tunName = tunnel.DefaultTunName
 	}
 
-	gameConfig := tunnel.BuildGameConfig(p.AcctCustom, p.KCP)
+	gameConfig := tunnel.BuildGameConfigWithKCP(p.AcctCustom, resolveKCPConfig(p.KCPMode, p.KCP, p.KCPTunnels))
 	cfg := map[string]interface{}{
 		"server": map[string]interface{}{
 			"address": p.NodeIP,
@@ -186,6 +207,7 @@ type ActiveTunnel struct {
 	marker          *tunnel.ScopeMarker
 	cgroup          procscope.Mover
 	scoperDone      chan struct{}
+	kcpMonDone      chan struct{}
 	doneCh          chan error
 	closeOnce       sync.Once
 	closeErr        error
@@ -207,12 +229,17 @@ func (t *ActiveTunnel) Close() error {
 		if t.runCancel != nil {
 			t.runCancel()
 		}
-		if t.scoperDone != nil {
+		waitWorkers := func(ch <-chan struct{}, timeout time.Duration) {
+			if ch == nil {
+				return
+			}
 			select {
-			case <-t.scoperDone:
-			case <-time.After(2 * time.Second):
+			case <-ch:
+			case <-time.After(timeout):
 			}
 		}
+		waitWorkers(t.kcpMonDone, 2*time.Second)
+		waitWorkers(t.scoperDone, 2*time.Second)
 
 		var errs []error
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -295,6 +322,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	if mode == "" {
 		mode = CaptureGame
 	}
+	kcpCfg := resolveKCPConfig(opts.KCPMode, opts.KCP, opts.KCPTunnels)
 
 	type acctResult struct {
 		detail *model.AcctDetailAllResponse
@@ -466,6 +494,8 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 			NodePort:        nodePort,
 			NodeName:        nodeName,
 			NodeRTT:         nodeRTT,
+			KCPMode:         kcpCfg.Mode,
+			KCPTunnels:      kcpCfg.EffectiveTunnelCount(),
 			TunName:         tunName,
 			PrefixLen:       24,
 			MTU:             mtu,
@@ -580,7 +610,9 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		TunName:     tunDev.Name,
 		GameID:      opts.GameID,
 		AcctCustom:  acctCustom,
-		KCP:         opts.KCP,
+		KCP:         kcpCfg.Enabled(),
+		KCPMode:     kcpCfg.Mode,
+		KCPTunnels:  kcpCfg.TunnelCount,
 		MultiLinks:  mhLinks,
 	})
 	cfgBytes, err := json.Marshal(tunnelCfg)
@@ -597,6 +629,27 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	active.engineStarted = true
 	if err := tunnel.DefaultEngine.Start(string(cfgBytes), int(tunDev.File.Fd())); err != nil {
 		return nil, fmt.Errorf("start QyProxy engine: %w", err)
+	}
+
+	if kcpCfg.Mode == tunnel.KCPModeAuto {
+		monitorTargetIP := nodeIP
+		assumeReachable := false
+		if mhPlan != nil && len(mhPlan.Chosen) > 0 && mhPlan.Chosen[0].PublicIP != "" {
+			monitorTargetIP = mhPlan.Chosen[0].PublicIP
+			assumeReachable = true
+		}
+		monDone := make(chan struct{})
+		active.kcpMonDone = monDone
+		mon := &KCPMonitor{
+			TargetIP:        monitorTargetIP,
+			AssumeReachable: assumeReachable,
+			PushFn:          tunnel.DefaultEngine.UpdateKCPMetrics,
+			Logf:            logf,
+		}
+		go func() {
+			defer close(monDone)
+			mon.Run(runCtx)
+		}()
 	}
 
 	localIP := net.ParseIP(defaultTunIPStr).To4()

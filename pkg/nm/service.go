@@ -252,17 +252,6 @@ func routeBatch(verb string, cidrs []string, gw, dev string) []string {
 	return tunnel.RouteBatch(verb, cidrs, gw, dev)
 }
 
-func parseBoolOption(val string, def bool) bool {
-	switch strings.ToLower(strings.TrimSpace(val)) {
-	case "false", "0", "no", "off":
-		return false
-	case "true", "1", "yes", "on":
-		return true
-	default:
-		return def
-	}
-}
-
 func splitSemicolonList(raw string) []string {
 	var out []string
 	for _, part := range strings.Split(raw, ";") {
@@ -332,9 +321,22 @@ func parseVPNOptions(connection map[string]map[string]dbus.Variant) (vpnProfile,
 		}
 	}
 
-	kcpEnabled := true
+	kcpMode := tunnel.KCPModeAuto
 	if rawKCP, ok := vpnSetting(vpnData, "kcp"); ok {
-		kcpEnabled = parseBoolOption(rawKCP, true)
+		parsedKCP, err := tunnel.ParseKCPMode(rawKCP)
+		if err != nil {
+			return vpnProfile{}, err
+		}
+		kcpMode = parsedKCP
+	}
+
+	kcpTunnels := 0
+	if rawKT, ok := vpnSetting(vpnData, "kcp_tunnels"); ok && strings.TrimSpace(rawKT) != "" {
+		parsedKT, err := strconv.Atoi(strings.TrimSpace(rawKT))
+		if err != nil || parsedKT < tunnel.MinKCPTunnelCount || parsedKT > tunnel.MaxKCPTunnelCount {
+			return vpnProfile{}, fmt.Errorf("invalid kcp_tunnels %q (expected %d-%d)", rawKT, tunnel.MinKCPTunnelCount, tunnel.MaxKCPTunnelCount)
+		}
+		kcpTunnels = parsedKT
 	}
 
 	rawCapture, _ := vpnSetting(vpnData, "capture")
@@ -371,7 +373,9 @@ func parseVPNOptions(connection map[string]map[string]dbus.Variant) (vpnProfile,
 			TunName:          tunName,
 			MTU:              mtu,
 			MultiHopMaxLinks: multiHopMaxLinks,
-			KCP:              kcpEnabled,
+			KCP:              kcpMode != tunnel.KCPModeOff,
+			KCPMode:          kcpMode,
+			KCPTunnels:       kcpTunnels,
 			Capture:          capture,
 			GameNames:        splitSemicolonList(rawNames),
 			GamePaths:        splitSemicolonList(rawPaths),

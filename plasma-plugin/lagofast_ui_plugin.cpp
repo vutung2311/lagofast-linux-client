@@ -1,4 +1,3 @@
-#include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
 #include <QFile>
@@ -80,9 +79,12 @@ public:
         m_multiHopCombo->addItem(QStringLiteral("Off"), QStringLiteral("off"));
         form->addRow(QStringLiteral("Multi-hop:"), m_multiHopCombo);
 
-        m_kcpCheck = new QCheckBox(QStringLiteral("Enable QyProxy KCP adaptive packet duplication"), this);
-        m_kcpCheck->setChecked(true);
-        form->addRow(QString(), m_kcpCheck);
+        m_kcpCombo = new QComboBox(this);
+        m_kcpCombo->addItem(QStringLiteral("Auto (KCP tunnel + adaptive dup)"), QStringLiteral("auto"));
+        m_kcpCombo->addItem(QStringLiteral("Force ARQ (always-on 1x KCP)"), QStringLiteral("force"));
+        m_kcpCombo->addItem(QStringLiteral("Aggressive 2x dup (lossy Wi-Fi)"), QStringLiteral("dup2"));
+        m_kcpCombo->addItem(QStringLiteral("Off (UDP tunnel only)"), QStringLiteral("off"));
+        form->addRow(QStringLiteral("KCP tunnel:"), m_kcpCombo);
 
         m_captureCombo = new QComboBox(this);
         m_captureCombo->addItem(QStringLiteral("Game processes only (game)"), QStringLiteral("game"));
@@ -117,7 +119,7 @@ public:
             m_zoneIdEdit->clear();
             m_nodeIpEdit->clear();
             m_multiHopCombo->setCurrentIndex(0);
-            m_kcpCheck->setChecked(true);
+            m_kcpCombo->setCurrentIndex(0);
             m_captureCombo->setCurrentIndex(0);
             m_gameNamesEdit->clear();
             m_gamePathsEdit->clear();
@@ -159,11 +161,18 @@ public:
         }
 
         const QString kcp = data.value(QStringLiteral("kcp")).trimmed().toLower();
-        m_kcpCheck->setChecked(
-            kcp != QStringLiteral("false") &&
-            kcp != QStringLiteral("0") &&
-            kcp != QStringLiteral("no") &&
-            kcp != QStringLiteral("off"));
+        if (kcp == QStringLiteral("false") || kcp == QStringLiteral("0") ||
+            kcp == QStringLiteral("no") || kcp == QStringLiteral("off")) {
+            m_kcpCombo->setCurrentIndex(m_kcpCombo->findData(QStringLiteral("off")));
+        } else if (kcp == QStringLiteral("force") || kcp == QStringLiteral("always") ||
+                   kcp == QStringLiteral("arq")) {
+            m_kcpCombo->setCurrentIndex(m_kcpCombo->findData(QStringLiteral("force")));
+        } else if (kcp == QStringLiteral("dup2") || kcp == QStringLiteral("aggressive") ||
+                   kcp == QStringLiteral("lossy")) {
+            m_kcpCombo->setCurrentIndex(m_kcpCombo->findData(QStringLiteral("dup2")));
+        } else {
+            m_kcpCombo->setCurrentIndex(m_kcpCombo->findData(QStringLiteral("auto")));
+        }
 
         const QString capture = data.value(QStringLiteral("capture")).trimmed().toLower();
         if (capture == QStringLiteral("all") || capture == QStringLiteral("system") ||
@@ -200,7 +209,7 @@ public:
         if (!multihop.isEmpty()) {
             data.insert(QStringLiteral("multihop"), multihop);
         }
-        data.insert(QStringLiteral("kcp"), m_kcpCheck->isChecked() ? QStringLiteral("true") : QStringLiteral("off"));
+        data.insert(QStringLiteral("kcp"), m_kcpCombo->currentData().toString());
         data.insert(QStringLiteral("capture"), m_captureCombo->currentData().toString());
 
         const QString gameNames = m_gameNamesEdit->text().trimmed();
@@ -254,7 +263,7 @@ private:
     QLineEdit *m_zoneIdEdit = nullptr;
     QLineEdit *m_nodeIpEdit = nullptr;
     QComboBox *m_multiHopCombo = nullptr;
-    QCheckBox *m_kcpCheck = nullptr;
+    QComboBox *m_kcpCombo = nullptr;
     QComboBox *m_captureCombo = nullptr;
     QLineEdit *m_gameNamesEdit = nullptr;
     QLineEdit *m_gamePathsEdit = nullptr;

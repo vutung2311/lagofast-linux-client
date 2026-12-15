@@ -22,6 +22,26 @@ import (
 	"github.com/lagofast/lagofast-vpn/pkg/tunnel"
 )
 
+type kcpModeFlag tunnel.KCPMode
+
+func (k *kcpModeFlag) String() string {
+	if *k == "" {
+		return string(tunnel.KCPModeAuto)
+	}
+	return string(*k)
+}
+
+func (k *kcpModeFlag) Set(v string) error {
+	mode, err := tunnel.ParseKCPMode(v)
+	if err != nil {
+		return err
+	}
+	*k = kcpModeFlag(mode)
+	return nil
+}
+
+func (k *kcpModeFlag) IsBoolFlag() bool { return true }
+
 func printUsage() {
 	fmt.Println("LagoFast VPN Client for Linux")
 	fmt.Println("\nUsage:")
@@ -224,7 +244,9 @@ func main() {
 		mtu := connCmd.Int("mtu", tunnel.DefaultMTU, "TUN interface MTU")
 		multiHop := connCmd.Bool("multihop", true, "Enable multi-hop links")
 		multiHopLinks := connCmd.Int("multihop-links", 2, "Maximum multi-hop links (1 or 2)")
-		kcp := connCmd.Bool("kcp", true, "Enable QyProxy KCP tunnel with adaptive packet duplication")
+		kcpFlag := kcpModeFlag(tunnel.KCPModeAuto)
+		connCmd.Var(&kcpFlag, "kcp", "KCP mode: auto, force (1x ARQ), dup2 (2x redundant), or off")
+		kcpTunnels := connCmd.Int("kcp-tunnels", 0, "Number of pooled KCP tunnel connections (1-6, 0=auto/3)")
 		captureFlag := connCmd.String("capture", "game", "Capture scope: game (only game processes) or all (all traffic to game CIDRs)")
 		var gameNames, gamePaths stringList
 		connCmd.Var(&gameNames, "game-name", "Extra executable name to capture (repeatable, e.g. wwm.exe)")
@@ -244,6 +266,11 @@ func main() {
 			fmt.Printf("Error: %v\n", err)
 			return
 		}
+		if *kcpTunnels != 0 && (*kcpTunnels < tunnel.MinKCPTunnelCount || *kcpTunnels > tunnel.MaxKCPTunnelCount) {
+			fmt.Printf("Error: -kcp-tunnels must be 0 or between %d and %d\n", tunnel.MinKCPTunnelCount, tunnel.MaxKCPTunnelCount)
+			return
+		}
+		kcpMode := tunnel.KCPMode(kcpFlag)
 
 		mhMaxLinks := *multiHopLinks
 		if !*multiHop {
@@ -265,7 +292,9 @@ func main() {
 			TunName:          *tunName,
 			MTU:              *mtu,
 			MultiHopMaxLinks: mhMaxLinks,
-			KCP:              *kcp,
+			KCP:              kcpMode != tunnel.KCPModeOff,
+			KCPMode:          kcpMode,
+			KCPTunnels:       *kcpTunnels,
 			Capture:          captureMode,
 			GameNames:        gameNames,
 			GamePaths:        gamePaths,
@@ -287,6 +316,11 @@ func main() {
 		fmt.Printf("Relay:      %s (%s:%d)\n", info.NodeName, info.NodeIP, info.NodePort)
 		if info.MultiHopSummary != "" {
 			fmt.Printf("Multi-hop:  %s\n", info.MultiHopSummary)
+		}
+		if info.KCPMode == tunnel.KCPModeOff {
+			fmt.Println("KCP:        off")
+		} else {
+			fmt.Printf("KCP:        %s (%d pooled tunnels)\n", info.KCPMode, info.KCPTunnels)
 		}
 		printCaptureBanner(info)
 		fmt.Println("LagoFast GPN connected. Press Ctrl+C to terminate.")
@@ -363,7 +397,9 @@ func main() {
 		zoneID := nmAddCmd.Int("z", 0, "Zone ID (optional)")
 		nodeIP := nmAddCmd.String("node", "", "Optional explicit node IP")
 		multiHop := nmAddCmd.String("multihop", "2", "Multi-hop setting: 2, 1, or off")
-		kcp := nmAddCmd.Bool("kcp", true, "Enable QyProxy KCP tunnel with adaptive packet duplication")
+		kcpFlag := kcpModeFlag(tunnel.KCPModeAuto)
+		nmAddCmd.Var(&kcpFlag, "kcp", "KCP mode: auto, force (1x ARQ), dup2 (2x redundant), or off")
+		kcpTunnels := nmAddCmd.Int("kcp-tunnels", 0, "Number of pooled KCP tunnel connections (1-6, 0=auto/3)")
 		captureFlag := nmAddCmd.String("capture", "game", "Capture scope: game (only game processes) or all")
 		var gameNames, gamePaths stringList
 		nmAddCmd.Var(&gameNames, "game-name", "Extra executable name to capture (repeatable)")
@@ -375,6 +411,11 @@ func main() {
 			fmt.Printf("Error: %v\n", err)
 			return
 		}
+		if *kcpTunnels != 0 && (*kcpTunnels < tunnel.MinKCPTunnelCount || *kcpTunnels > tunnel.MaxKCPTunnelCount) {
+			fmt.Printf("Error: -kcp-tunnels must be 0 or between %d and %d\n", tunnel.MinKCPTunnelCount, tunnel.MaxKCPTunnelCount)
+			return
+		}
+		kcpMode := tunnel.KCPMode(kcpFlag)
 		for _, v := range append(append([]string(nil), gameNames...), gamePaths...) {
 			if strings.ContainsAny(v, ",;") {
 				fmt.Printf("Error: %q contains ',' or ';', which NetworkManager vpn.data cannot carry.\n", v)
@@ -402,8 +443,11 @@ func main() {
 		if mh := strings.TrimSpace(*multiHop); mh != "" && mh != "2" {
 			vpnParts = append(vpnParts, fmt.Sprintf("multihop=%s", mh))
 		}
-		if !*kcp {
-			vpnParts = append(vpnParts, "kcp=off")
+		if kcpMode != tunnel.KCPModeAuto {
+			vpnParts = append(vpnParts, fmt.Sprintf("kcp=%s", kcpMode))
+		}
+		if *kcpTunnels > 0 {
+			vpnParts = append(vpnParts, fmt.Sprintf("kcp_tunnels=%d", *kcpTunnels))
 		}
 		vpnParts = append(vpnParts, fmt.Sprintf("capture=%s", strings.ToLower(strings.TrimSpace(*captureFlag))))
 		if len(gameNames) > 0 {

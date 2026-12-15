@@ -36,6 +36,7 @@ func TestParseVPNOptions(t *testing.T) {
 		}
 		o := prof.Options
 		if o.GameID != 54758 || o.ZoneID != 45983 || o.MultiHopMaxLinks != 2 || !o.KCP ||
+			o.KCPMode != tunnel.KCPModeAuto || o.KCPTunnels != 0 ||
 			o.Capture != booster.CaptureGame || o.TunName != tunnel.DefaultTunName || o.MTU != tunnel.DefaultMTU {
 			t.Fatalf("unexpected defaults: %+v", o)
 		}
@@ -45,16 +46,17 @@ func TestParseVPNOptions(t *testing.T) {
 		conn := map[string]map[string]dbus.Variant{
 			"vpn": {
 				"data": dbus.MakeVariant(map[string]string{
-					"game_id":    "39900",
-					"zone_id":    "1234",
-					"node_ip":    "150.109.94.71",
-					"multihop":   "1",
-					"kcp":        "off",
-					"capture":    "all",
-					"game_names": "cs2.exe;hl2.exe",
-					"game_paths": "/games/cs2.sh;/opt/cs2",
-					"tun_name":   "lagofast1",
-					"mtu":        "1400",
+					"game_id":     "39900",
+					"zone_id":     "1234",
+					"node_ip":     "150.109.94.71",
+					"multihop":    "1",
+					"kcp":         "off",
+					"kcp_tunnels": "4",
+					"capture":     "all",
+					"game_names":  "cs2.exe;hl2.exe",
+					"game_paths":  "/games/cs2.sh;/opt/cs2",
+					"tun_name":    "lagofast1",
+					"mtu":         "1400",
 				}),
 				"secrets": dbus.MakeVariant(map[string]string{
 					"token": "secret-tok",
@@ -70,7 +72,8 @@ func TestParseVPNOptions(t *testing.T) {
 		}
 		o := prof.Options
 		if o.GameID != 39900 || o.ZoneID != 1234 || o.NodeIP != "150.109.94.71" ||
-			o.MultiHopMaxLinks != 1 || o.KCP || o.Capture != booster.CaptureAll ||
+			o.MultiHopMaxLinks != 1 || o.KCP || o.KCPMode != tunnel.KCPModeOff || o.KCPTunnels != 4 ||
+			o.Capture != booster.CaptureAll ||
 			o.TunName != "lagofast1" || o.MTU != 1400 {
 			t.Fatalf("unexpected overrides: %+v", o)
 		}
@@ -82,6 +85,27 @@ func TestParseVPNOptions(t *testing.T) {
 		}
 	})
 
+	t.Run("kcp force and dup2 modes", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw  string
+			want tunnel.KCPMode
+		}{
+			{"force", tunnel.KCPModeForce},
+			{"dup2", tunnel.KCPModeDup2},
+		} {
+			conn := map[string]map[string]dbus.Variant{
+				"vpn": {"data": dbus.MakeVariant(map[string]string{"kcp": tc.raw})},
+			}
+			prof, err := parseVPNOptions(conn)
+			if err != nil {
+				t.Fatalf("parseVPNOptions(%q) failed: %v", tc.raw, err)
+			}
+			if !prof.Options.KCP || prof.Options.KCPMode != tc.want {
+				t.Fatalf("kcp=%q got (%v, %q), want (true, %q)", tc.raw, prof.Options.KCP, prof.Options.KCPMode, tc.want)
+			}
+		}
+	})
+
 	t.Run("invalid values return errors", func(t *testing.T) {
 		badCases := []map[string]string{
 			{"game_id": "abc"},
@@ -89,6 +113,10 @@ func TestParseVPNOptions(t *testing.T) {
 			{"mtu": "200"},
 			{"capture": "invalid"},
 			{"multihop": "bogus"},
+			{"kcp": "bogus"},
+			{"kcp_tunnels": "0"},
+			{"kcp_tunnels": "7"},
+			{"kcp_tunnels": "abc"},
 		}
 		for _, data := range badCases {
 			conn := map[string]map[string]dbus.Variant{

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/lagofast/lagofast-vpn/pkg/procscope"
+	"github.com/lagofast/lagofast-vpn/pkg/tunnel"
 )
 
 func TestParseCaptureMode(t *testing.T) {
@@ -91,8 +92,23 @@ func TestBuildTunnelConfig(t *testing.T) {
 	}
 	customProfile := cfg["customProfile"].(map[string]interface{})
 	gc := customProfile["qyproxy_game_config"].(map[string]interface{})
-	if gc["enableKcp"] != true {
-		t.Fatalf("expected enableKcp=true, got %+v", gc)
+	if gc["enableKcp"] != true || gc["turnOnKcpTunnelForce"] != true {
+		t.Fatalf("expected enableKcp=true and turnOnKcpTunnelForce=true, got %+v", gc)
+	}
+
+	forceCfg := BuildTunnelConfig(TunnelConfigParams{
+		NodeIP:     "1.2.3.4",
+		NodePort:   9993,
+		GameID:     1,
+		KCPMode:    tunnel.KCPModeForce,
+		KCPTunnels: 4,
+	})
+	forceGC := forceCfg["customProfile"].(map[string]interface{})["qyproxy_game_config"].(map[string]interface{})
+	if forceGC["tunnelCount"] != 4 {
+		t.Fatalf("expected tunnelCount=4, got %v", forceGC["tunnelCount"])
+	}
+	if forceGC["kcpDupRulers"].(map[string]interface{})["fixedDup"] != 1 {
+		t.Fatalf("expected fixedDup=1 for KCPModeForce, got %+v", forceGC["kcpDupRulers"])
 	}
 
 	noMH := BuildTunnelConfig(TunnelConfigParams{NodeIP: "1.2.3.4", NodePort: 9993, GameID: 1, KCP: false})
