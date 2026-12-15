@@ -298,40 +298,9 @@ func RemoveActiveSubnets(path string) {
 // server-supplied settings, optionally enabling KCP + adaptive packet
 // duplication, and pinning client-safety overrides.
 func BuildGameConfig(acctCustom map[string]interface{}, kcpEnabled bool) map[string]interface{} {
-	gameConfig := map[string]interface{}{
-		"confuse":            7,
-		"enableProxyModeDNS": false,
-		"enableUdpTunnel":    true,
-		"nat_open":           false,
-	}
-	if acctCustom != nil {
-		if gc, ok := acctCustom["qyproxy_game_config"].(map[string]interface{}); ok {
-			for k, v := range gc {
-				gameConfig[k] = v
-			}
-		}
-	}
+	mode := KCPModeOff
 	if kcpEnabled {
-		gameConfig["enableTcpClose"] = true
-		gameConfig["enableTcpTimeout"] = false
-		gameConfig["enableKcp"] = true
-		gameConfig["enableKcpFully"] = true
-		gameConfig["enableKcpTunnel"] = true
-		gameConfig["kcpDupRulers"] = map[string]interface{}{
-			"fixedDup": 0,
-			"rulers": []map[string]interface{}{
-				{"delayVariance": 1.5, "lostRate": 2, "dup": 2},
-				{"delayVariance": 5.5, "lostRate": 5, "dup": 3},
-				{"delayVariance": 10.5, "lostRate": 10, "dup": 4},
-				{"delayVariance": 80, "lostRate": 15, "dup": 5},
-			},
-		}
+		mode = KCPModeAuto
 	}
-	// For PC games connecting directly by IP rather than DNS fake-IP,
-	// enableProxyModeDNS MUST be false so lwIP does not drop direct IP sessions.
-	gameConfig["enableProxyModeDNS"] = false
-	// DEBUG logging makes the native engine write synchronously from its packet
-	// threads. Pin after merging; set LAGOFAST_NATIVE_DEBUG=1 to diagnose.
-	gameConfig["log_level"] = NativeLogLevel()
-	return gameConfig
+	return BuildGameConfigWithKCP(acctCustom, KCPConfig{Mode: mode})
 }

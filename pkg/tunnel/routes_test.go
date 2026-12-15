@@ -143,14 +143,25 @@ func TestBuildGameConfig(t *testing.T) {
 	if cfg["confuse"] != 9 {
 		t.Fatalf("expected server confuse=9 preserved, got %v", cfg["confuse"])
 	}
-	if cfg["enableKcp"] != true || cfg["enableKcpFully"] != true || cfg["enableKcpTunnel"] != true {
-		t.Fatalf("expected KCP enabled, got %+v", cfg)
+	if cfg["enableKcp"] != true || cfg["enableKcpFully"] != true ||
+		cfg["turnOnKcpTunnelForce"] != true || cfg["turnOffKcpTunnel"] != false {
+		t.Fatalf("expected KCP enabled with turnOnKcpTunnelForce=true, got %+v", cfg)
+	}
+	if _, ok := cfg["enableKcpTunnel"]; ok {
+		t.Fatalf("expected dead enableKcpTunnel key omitted, got %+v", cfg)
+	}
+	if cfg["tunnelCount"] != DefaultKCPTunnelCount || cfg["kcpAliveDeadline"] != DefaultKCPAliveDeadline {
+		t.Fatalf("expected default tunnelCount=%d and kcpAliveDeadline=%d, got %v / %v",
+			DefaultKCPTunnelCount, DefaultKCPAliveDeadline, cfg["tunnelCount"], cfg["kcpAliveDeadline"])
 	}
 	if _, ok := cfg["kcpDupRulers"]; !ok {
 		t.Fatalf("expected kcpDupRulers present when kcpEnabled=true")
 	}
 
 	noKCP := BuildGameConfig(custom, false)
+	if noKCP["enableKcp"] != false || noKCP["turnOffKcpTunnel"] != true || noKCP["turnOnKcpTunnelForce"] != false {
+		t.Fatalf("expected KCP disabled with turnOffKcpTunnel=true, got %+v", noKCP)
+	}
 	if _, ok := noKCP["kcpDupRulers"]; ok {
 		t.Fatalf("expected kcpDupRulers omitted when kcpEnabled=false")
 	}
