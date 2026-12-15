@@ -360,6 +360,15 @@ func MeasureHopDelaysStable(cands []HopCandidate, topN int, timeout time.Duratio
 	return out
 }
 
+// ProbeICMPStats sends `count` spaced ICMP echo requests to ip and returns the
+// individual RTT samples (ms) alongside the total probe count sent.
+func ProbeICMPStats(ctx context.Context, ip string, count int, interval, timeout time.Duration) (samples []float64, sent int) {
+	if count < 1 {
+		count = 1
+	}
+	return pingICMPManyCtx(ctx, ip, count, 0, interval, timeout), count
+}
+
 func roundTenth(v float64) float64 {
 	return float64(int64(v*10+0.5)) / 10
 }
