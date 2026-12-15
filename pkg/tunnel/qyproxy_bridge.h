@@ -23,6 +23,10 @@ int qyproxy_init(const char* lib_dir);
 // Returns 0 on success, or non-zero error code.
 int qyproxy_start(const char* config_json, int tun_fd);
 
+// Push a runtime configuration operation JSON payload (e.g. live KCP dup metrics) to the running QyProxy engine.
+// Returns 0 on success, or non-zero error code.
+int qyproxy_set_config_processing(const char* config_json);
+
 // Stop the QyProxy client tunnel and release resources.
 void qyproxy_stop(void);
 

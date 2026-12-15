@@ -27,6 +27,7 @@ typedef void (*str_free_t)(ndk_string*);
 typedef void (*ctor_t)(void*);
 typedef void (*initial_t)(void*, ndk_string*);
 typedef bool (*start_t)(void*, void*, ndk_string*, ndk_string*);
+typedef void (*set_config_processing_t)(void*, ndk_string*, ndk_string*);
 typedef void (*stop_t)(void*, ndk_string*);
 
 static std::recursive_mutex g_mutex;
@@ -44,6 +45,7 @@ static str_free_t g_str_free = NULL;
 static ctor_t g_ctor = NULL;
 static initial_t g_fn_initial = NULL;
 static start_t g_fn_start = NULL;
+static set_config_processing_t g_fn_set_config_processing = NULL;
 static stop_t g_fn_stop = NULL;
 
 static void* g_client = NULL;
@@ -346,6 +348,7 @@ int qyproxy_init(const char* lib_dir) {
     g_ctor = (ctor_t)(qy_base + 0x3dab0);
     g_fn_initial = (initial_t)(qy_base + 0x42070);
     g_fn_start = (start_t)(qy_base + 0x45370);
+    g_fn_set_config_processing = (set_config_processing_t)(qy_base + 0x49230);
 
     g_initialized = true;
     return 0;
@@ -433,6 +436,25 @@ int qyproxy_start(const char* config_json, int tun_fd) {
     }
 
     g_running = 1;
+    return 0;
+}
+
+int qyproxy_set_config_processing(const char* config_json) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    if (!g_initialized || !g_running || !g_client || !g_fn_set_config_processing || !config_json || !config_json[0]) {
+        return -1;
+    }
+
+    ndk_string cfg_str;
+    make_ndk_str(&cfg_str, config_json);
+
+    ndk_string tag_str;
+    make_ndk_str(&tag_str, "QyProxy");
+
+    g_fn_set_config_processing(g_client, &cfg_str, &tag_str);
+
+    free_ndk_str(&cfg_str);
+    free_ndk_str(&tag_str);
     return 0;
 }
 

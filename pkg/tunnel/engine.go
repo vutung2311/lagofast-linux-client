@@ -93,6 +93,30 @@ func (e *Engine) Start(configJSON string, tunFd int) error {
 	return nil
 }
 
+// SetConfigProcessing pushes a runtime operations JSON payload to the running QyProxy engine.
+func (e *Engine) SetConfigProcessing(configJSON string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if configJSON == "" {
+		return errors.New("empty configJSON")
+	}
+
+	cConfig := C.CString(configJSON)
+	defer C.free(unsafe.Pointer(cConfig))
+
+	if ret := C.qyproxy_set_config_processing(cConfig); ret != 0 {
+		return fmt.Errorf("qyproxy_set_config_processing failed (code %d)", int(ret))
+	}
+	return nil
+}
+
+// UpdateKCPMetrics pushes live RTT delay variance (ms) and packet loss rate (%)
+// into the running QyProxy engine to drive adaptive KCP duplication and stability tracking.
+func (e *Engine) UpdateKCPMetrics(delayVarianceMs, lostRatePct float64) error {
+	return e.SetConfigProcessing(FormatKCPMetricsJSON(delayVarianceMs, lostRatePct))
+}
+
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
