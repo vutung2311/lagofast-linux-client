@@ -404,8 +404,30 @@ func verifyPathsTCP(main, replicas []MultiHopNode, delays []HopDelay) ([]MultiHo
 	return adjust(main), adjust(replicas)
 }
 
+// pathsSharePublicHop reports whether two multi-hop paths share any public
+// entry, intermediate, or exit hop IP (which causes shared-session collisions
+// inside libproxy.so when both links are active).
+func pathsSharePublicHop(a, b MultiHopNode) bool {
+	seen := make(map[string]bool)
+	if a.PublicIP != "" {
+		seen[a.PublicIP] = true
+	}
+	for _, ip := range PublicHopIPs(a) {
+		seen[ip] = true
+	}
+	if b.PublicIP != "" && seen[b.PublicIP] {
+		return true
+	}
+	for _, ip := range PublicHopIPs(b) {
+		if seen[ip] {
+			return true
+		}
+	}
+	return false
+}
+
 // PickLinks chooses the main path and, when available, the lowest-latency
-// distinct-entry backup path across replicas and main[1:] within maxBackupDeltaMs.
+// public-hop-disjoint backup path across replicas and main[1:] within maxBackupDeltaMs.
 func PickLinks(main, replicas []MultiHopNode) []MultiHopNode {
 	if len(main) == 0 {
 		return nil
@@ -420,7 +442,7 @@ func PickLinks(main, replicas []MultiHopNode) []MultiHopNode {
 
 	// Check replicas before main[1:] so ties break in favor of replica diversity.
 	for _, cand := range append(append([]MultiHopNode(nil), replicas...), main[1:]...) {
-		if cand.PublicIP == "" || cand.PublicIP == primary.PublicIP {
+		if cand.PublicIP == "" || pathsSharePublicHop(primary, cand) {
 			continue
 		}
 		eff := effectivePathDelay(cand)

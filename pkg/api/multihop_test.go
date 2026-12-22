@@ -162,6 +162,39 @@ func TestVerifyPathsTCPDemotesCongestedAndUnreachable(t *testing.T) {
 	}
 }
 
+func TestPickLinksSkipsSharedExitOrIntermediateHop(t *testing.T) {
+	primary := MultiHopNode{
+		PublicIP: "43.134.237.135",
+		Delay:    34.4,
+		Path:     []HopPathEntry{{IP: "43.134.237.135"}},
+	}
+	collidingBackup := MultiHopNode{
+		PublicIP: "43.159.57.137",
+		Delay:    35.2,
+		Path: []HopPathEntry{
+			{IP: "43.159.57.137"},
+			{IP: "192.168.104.155"},
+			{IP: "192.168.104.17"},
+			{IP: "43.134.237.135"}, // shares primary's exit IP
+		},
+	}
+	disjointBackup := MultiHopNode{
+		PublicIP: "43.156.239.188",
+		Delay:    38.0,
+		Path:     []HopPathEntry{{IP: "43.156.239.188"}},
+	}
+
+	got := PickLinks([]MultiHopNode{primary, disjointBackup}, []MultiHopNode{collidingBackup})
+	if len(got) != 2 || got[0].PublicIP != "43.134.237.135" || got[1].PublicIP != "43.156.239.188" {
+		t.Fatalf("expected disjoint backup 43.156.239.188 (skipping colliding 43.159.57.137), got %+v", got)
+	}
+
+	gotOnlyPrimary := PickLinks([]MultiHopNode{primary}, []MultiHopNode{collidingBackup})
+	if len(gotOnlyPrimary) != 1 || gotOnlyPrimary[0].PublicIP != "43.134.237.135" {
+		t.Fatalf("expected colliding backup to be dropped when no disjoint backup exists, got %+v", gotOnlyPrimary)
+	}
+}
+
 func TestShortestPathsRequestAndDecode(t *testing.T) {
 	areas := `[{"area":"sg","nodes":[` +
 		`{"id":2,"publicip":"2.2.2.2","delay":31.0,"path":[{"ip":"2.2.2.2","tcp_port":[1]}]},` +
