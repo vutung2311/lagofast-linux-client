@@ -54,6 +54,9 @@ func OpenTun(name string, mtu int) (*Device, error) {
 	)
 	if errno != 0 {
 		unix.Close(fd)
+		if errno == unix.EBUSY {
+			return nil, fmt.Errorf("ioctl TUNSETIFF failed: %w (interface %s is busy — another lagofast or NetworkManager tunnel may already be running)", errno, name)
+		}
 		return nil, fmt.Errorf("ioctl TUNSETIFF failed: %w", errno)
 	}
 

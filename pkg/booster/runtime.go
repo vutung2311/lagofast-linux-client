@@ -26,6 +26,10 @@ const (
 	defaultMultiHopTimeout  = 15 * time.Second
 )
 
+// ErrAuthFailed is emitted on ActiveTunnel.Done when QyProxy reports an
+// authentication failure or forced-offline event.
+var ErrAuthFailed = errors.New("engine authentication failed")
+
 // Options configures a LagoFast tunnel runtime instance.
 type Options struct {
 	Client           *api.Client
@@ -208,15 +212,39 @@ type ActiveTunnel struct {
 	runCancel       context.CancelFunc
 	engineStarted   bool
 	tunDev          *tunnel.Device
+	bypassMu        sync.Mutex
 	bypassCleanup   func()
 	tunRouteCleanup func()
 	marker          *tunnel.ScopeMarker
 	cgroup          procscope.Mover
+	statusMu        sync.Mutex
+	status          LiveStatus
 	scoperDone      chan struct{}
 	kcpMonDone      chan struct{}
+	roamDone        chan struct{}
+	eventDone       chan struct{}
 	doneCh          chan error
 	closeOnce       sync.Once
 	closeErr        error
+}
+
+func (t *ActiveTunnel) updateStatus(fn func(*LiveStatus)) {
+	t.statusMu.Lock()
+	fn(&t.status)
+	t.status.UpdatedAt = time.Now()
+	snap := t.status
+	t.statusMu.Unlock()
+	_ = WriteLiveStatus("", snap)
+}
+
+func (t *ActiveTunnel) emitDoneError(err error) {
+	if err == nil {
+		return
+	}
+	select {
+	case t.doneCh <- err:
+	default:
+	}
 }
 
 // Info returns metadata describing the active session and network configuration.
@@ -235,6 +263,9 @@ func (t *ActiveTunnel) Close() error {
 		if t.runCancel != nil {
 			t.runCancel()
 		}
+		if t.engineStarted {
+			tunnel.DefaultEngine.SetEventHandler(nil)
+		}
 		waitWorkers := func(ch <-chan struct{}, timeout time.Duration) {
 			if ch == nil {
 				return
@@ -245,6 +276,8 @@ func (t *ActiveTunnel) Close() error {
 			}
 		}
 		waitWorkers(t.kcpMonDone, 2*time.Second)
+		waitWorkers(t.roamDone, 2*time.Second)
+		waitWorkers(t.eventDone, 2*time.Second)
 		waitWorkers(t.scoperDone, 2*time.Second)
 
 		var errs []error
@@ -268,8 +301,12 @@ func (t *ActiveTunnel) Close() error {
 				errs = append(errs, fmt.Errorf("close tun device: %w", err))
 			}
 		}
-		if t.bypassCleanup != nil {
-			t.bypassCleanup()
+		t.bypassMu.Lock()
+		cleanupBypass := t.bypassCleanup
+		t.bypassCleanup = nil
+		t.bypassMu.Unlock()
+		if cleanupBypass != nil {
+			cleanupBypass()
 		}
 		if t.cgroup != nil {
 			if err := t.cgroup.Release(); err != nil {
@@ -277,6 +314,7 @@ func (t *ActiveTunnel) Close() error {
 			}
 		}
 		tunnel.RemoveActiveSubnets("")
+		RemoveLiveStatus("")
 		t.closeErr = errors.Join(errs...)
 	})
 	return t.closeErr
@@ -637,8 +675,83 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	if err := tunnel.DefaultEngine.Init(""); err != nil {
 		return nil, fmt.Errorf("init QyProxy engine: %w", err)
 	}
+
+	now := time.Now()
+	active.status = LiveStatus{
+		Active:          false,
+		GameID:          active.info.GameID,
+		ZoneID:          active.info.ZoneID,
+		TunName:         active.info.TunName,
+		MTU:             active.info.MTU,
+		NodeName:        active.info.NodeName,
+		NodeIP:          active.info.NodeIP,
+		MultiHopLinks:   active.info.MultiHopLinks,
+		MultiHopSummary: active.info.MultiHopSummary,
+		KCPMode:         string(active.info.KCPMode),
+		KCPTunnels:      active.info.KCPTunnels,
+		TCPMultipath:    string(active.info.TCPMultipath),
+		TCPSessions:     active.info.TCPSessions,
+		UDPSessions:     active.info.UDPSessions,
+		CaptureMode:     string(active.info.CaptureMode),
+		CaptureGroup:    active.info.CaptureGroup,
+		EngineState:     "CONNECTING",
+		StartedAt:       now,
+		UpdatedAt:       now,
+	}
+	if active.info.GatewayIP != nil {
+		active.status.GatewayIP = active.info.GatewayIP.String()
+		active.status.GatewayIface = active.info.GatewayIface
+	}
+
+	eventCh := make(chan tunnel.EngineEvent, 32)
+	tunnel.DefaultEngine.SetEventHandler(func(ev tunnel.EngineEvent) {
+		select {
+		case eventCh <- ev:
+		default:
+		}
+	})
+	eventDone := make(chan struct{})
+	active.eventDone = eventDone
+	go func() {
+		defer close(eventDone)
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case ev := <-eventCh:
+				if ev.S2 == "CONNECTED" || ev.S2 == "CONNECTING" {
+					state := ev.S2
+					active.updateStatus(func(st *LiveStatus) {
+						st.EngineState = state
+					})
+					continue
+				}
+				if snap, ok := tunnel.ParseDelayEvent(ev); ok {
+					active.updateStatus(func(st *LiveStatus) {
+						st.LocalDelayMs = snap.LocalDelayMs
+						st.TunnelDelayMs = snap.TunnelDelayMs
+						st.TunnelLossPct = snap.TunnelLossPct
+					})
+					continue
+				}
+				if reason, fatal := tunnel.ClassifyFatalEvent(ev); fatal {
+					if runCtx.Err() == nil {
+						logf("[LagoFast] Engine fatal event: %s\n", reason)
+						if tunnel.IsAuthFailureEvent(ev) {
+							active.emitDoneError(fmt.Errorf("%w: %s", ErrAuthFailed, reason))
+						} else {
+							active.emitDoneError(fmt.Errorf("engine %s", reason))
+						}
+					}
+					return
+				}
+			}
+		}
+	}()
+
 	active.engineStarted = true
 	if err := tunnel.DefaultEngine.Start(string(cfgBytes), int(tunDev.File.Fd())); err != nil {
+		tunnel.DefaultEngine.SetEventHandler(nil)
 		return nil, fmt.Errorf("start QyProxy engine: %w", err)
 	}
 
@@ -654,12 +767,47 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		mon := &KCPMonitor{
 			TargetIP:        monitorTargetIP,
 			AssumeReachable: assumeReachable,
-			PushFn:          tunnel.DefaultEngine.UpdateKCPMetrics,
-			Logf:            logf,
+			PushFn: func(v, l float64) error {
+				active.updateStatus(func(st *LiveStatus) {
+					st.JitterMs = v
+					st.MonitorLossPct = l
+				})
+				return tunnel.DefaultEngine.UpdateKCPMetrics(v, l)
+			},
+			Logf: logf,
 		}
 		go func() {
 			defer close(monDone)
 			mon.Run(runCtx)
+		}()
+	}
+
+	if active.info.GatewayIP != nil && active.info.GatewayIface != "" {
+		roamDone := make(chan struct{})
+		active.roamDone = roamDone
+		initGW := active.info.GatewayIP.String()
+		initDev := active.info.GatewayIface
+		watcher := &GatewayWatcher{
+			Logf: logf,
+			OnChange: func(oldGW, oldDev, newGW, newDev string) error {
+				active.bypassMu.Lock()
+				if active.bypassCleanup != nil {
+					active.bypassCleanup()
+				}
+				active.bypassCleanup = tunnel.SetupBypassRoutesForGateway(nodeIP, bypassCIDRs, newGW, newDev)
+				active.bypassMu.Unlock()
+				active.updateStatus(func(st *LiveStatus) {
+					st.GatewayIP = newGW
+					st.GatewayIface = newDev
+				})
+				return nil
+			},
+		}
+		go func() {
+			defer close(roamDone)
+			if rerr := watcher.Run(runCtx, initGW, initDev); rerr != nil && runCtx.Err() == nil {
+				active.emitDoneError(rerr)
+			}
 		}()
 	}
 
@@ -742,6 +890,13 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	if err := tunnel.WriteActiveSubnets("", activeCIDRs); err != nil {
 		logf("[LagoFast] Warning writing active subnets file: %v\n", err)
 	}
+	active.updateStatus(func(st *LiveStatus) {
+		st.Active = true
+		st.TunIP = localIP.String()
+		st.RouteCount = len(activeCIDRs)
+		st.CaptureMode = string(active.info.CaptureMode)
+		st.CaptureGroup = active.info.CaptureGroup
+	})
 
 	committed = true
 	return active, nil

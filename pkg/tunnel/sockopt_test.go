@@ -66,6 +66,15 @@ func TestProtectSocketFD_UDPOptions(t *testing.T) {
 	}
 	defer unix.Close(fd)
 
+	initRcv, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+	if err != nil {
+		t.Fatalf("GetsockoptInt(SO_RCVBUF before) failed: %v", err)
+	}
+	initSnd, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
+	if err != nil {
+		t.Fatalf("GetsockoptInt(SO_SNDBUF before) failed: %v", err)
+	}
+
 	protectSocketFD(fd, false)
 
 	tos, err := unix.GetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TOS)
@@ -81,6 +90,26 @@ func TestProtectSocketFD_UDPOptions(t *testing.T) {
 	}
 	if prio != 6 {
 		t.Fatalf("UDP SO_PRIORITY = %d, want 6", prio)
+	}
+	gotRcv, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+	if err != nil {
+		t.Fatalf("GetsockoptInt(SO_RCVBUF after) failed: %v", err)
+	}
+	gotSnd, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
+	if err != nil {
+		t.Fatalf("GetsockoptInt(SO_SNDBUF after) failed: %v", err)
+	}
+	if gotRcv < initRcv {
+		t.Fatalf("expected UDP SO_RCVBUF not shrunk below %d, got %d", initRcv, gotRcv)
+	}
+	if gotSnd < initSnd {
+		t.Fatalf("expected UDP SO_SNDBUF not shrunk below %d, got %d", initSnd, gotSnd)
+	}
+	if initRcv < 2*1024*1024 && gotRcv <= initRcv {
+		t.Fatalf("expected UDP SO_RCVBUF raised above %d, got %d", initRcv, gotRcv)
+	}
+	if initSnd < 1*1024*1024 && gotSnd <= initSnd {
+		t.Fatalf("expected UDP SO_SNDBUF raised above %d, got %d", initSnd, gotSnd)
 	}
 }
 

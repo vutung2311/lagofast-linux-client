@@ -5,6 +5,12 @@ package tunnel
 #cgo LDFLAGS: -ldl -lstdc++
 #include "qyproxy_bridge.h"
 #include <stdlib.h>
+
+extern void goQyProxyEventCallback(int code, int sub, int value, char* s1, char* s2, char* s3);
+
+static void register_go_event_cb(int enable) {
+    qyproxy_set_event_callback(enable ? (qyproxy_event_cb_t)goQyProxyEventCallback : NULL);
+}
 */
 import "C"
 import (
@@ -117,10 +123,25 @@ func (e *Engine) UpdateKCPMetrics(delayVarianceMs, lostRatePct float64) error {
 	return e.SetConfigProcessing(FormatKCPMetricsJSON(delayVarianceMs, lostRatePct))
 }
 
+// SetEventHandler registers (or clears when nil) a callback receiving engine
+// lifecycle and telemetry events from QyProxyClient::event_callback.
+func (e *Engine) SetEventHandler(fn func(EngineEvent)) {
+	eventMu.Lock()
+	eventHandler = fn
+	eventMu.Unlock()
+	if fn != nil {
+		C.register_go_event_cb(1)
+	} else {
+		C.register_go_event_cb(0)
+	}
+}
+
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	// Clear event handler before stopping so teardown DISCONNECTED events do not fire.
+	e.SetEventHandler(nil)
 	C.qyproxy_stop()
 }
 

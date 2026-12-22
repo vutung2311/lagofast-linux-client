@@ -19,6 +19,35 @@ func printTunStatus() {
 		return
 	}
 	fmt.Printf("TUN:          Active interface '%s' (MTU: %d)\n", iface.Name, iface.MTU)
+	st, serr := booster.ReadLiveStatus("")
+	if serr != nil || st == nil || !st.Active {
+		return
+	}
+	fmt.Printf("Game ID:      %d (zone %d)\n", st.GameID, st.ZoneID)
+	if st.MultiHopLinks > 0 {
+		fmt.Printf("Multi-hop:    %d link(s) — %s\n", st.MultiHopLinks, st.MultiHopSummary)
+	} else if st.NodeIP != "" {
+		fmt.Printf("Relay:        %s (%s)\n", st.NodeName, st.NodeIP)
+	}
+	if st.TunnelDelayMs > 0 || st.LocalDelayMs > 0 {
+		fmt.Printf("Latency:      tunnel %dms (%d%% loss), local %dms, jitter %.2fms\n",
+			st.TunnelDelayMs, st.TunnelLossPct, st.LocalDelayMs, st.JitterMs)
+	}
+	if st.KCPMode != "" {
+		fmt.Printf("KCP:          %s (%d pooled tunnels)\n", st.KCPMode, st.KCPTunnels)
+	}
+	if st.TCPSessions > 0 {
+		fmt.Printf("TCP:          multipath %s (%d TCP + %d KCP/UDP)\n", st.TCPMultipath, st.TCPSessions, st.UDPSessions)
+	} else if st.TCPMultipath != "" {
+		fmt.Println("TCP:          single-link (nodelay)")
+	}
+	if st.CaptureMode != "" {
+		fmt.Printf("Capture:      %s", st.CaptureMode)
+		if st.CaptureGroup != "" {
+			fmt.Printf(" (%s)", st.CaptureGroup)
+		}
+		fmt.Println()
+	}
 }
 
 // stringList is a repeatable string flag.

@@ -101,17 +101,29 @@ static_assert(offsetof(qy_event, value) == 0x20, "qy_event.value");
 static_assert(offsetof(qy_event, s2) == 0x28, "qy_event.s2");
 static_assert(offsetof(qy_event, s3) == 0x48, "qy_event.s3");
 
+static std::atomic<qyproxy_event_cb_t> g_event_cb{nullptr};
+
+void qyproxy_set_event_callback(qyproxy_event_cb_t cb) {
+    g_event_cb.store(cb, std::memory_order_release);
+}
+
 static void my_event_cb(void* self, qy_event* ev) {
     if (!ev) return;
+    const char* s1 = ndk_c_str(&ev->s1);
+    const char* s2 = ndk_c_str(&ev->s2);
+    const char* s3 = ndk_c_str(&ev->s3);
     char buf[1024];
     int n = snprintf(buf, sizeof(buf), "[QYPROXY] event code=%d sub=%d value=%d s1=%.200s s2=%.200s s3=%.200s\n",
-                     ev->code, ev->sub, ev->value,
-                     ndk_c_str(&ev->s1), ndk_c_str(&ev->s2), ndk_c_str(&ev->s3));
+                     ev->code, ev->sub, ev->value, s1, s2, s3);
     if (n > 0) {
         size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
         buf[len - 1] = '\n';
         ssize_t ignored = write(STDOUT_FILENO, buf, len);
         (void)ignored;
+    }
+    qyproxy_event_cb_t cb = g_event_cb.load(std::memory_order_acquire);
+    if (cb) {
+        cb(ev->code, ev->sub, ev->value, s1, s2, s3);
     }
 }
 
@@ -123,6 +135,8 @@ static constexpr int kLowLatencyDSCP = 0xb8;
 static constexpr int kLowLatencyPriority = 6;
 static constexpr int kLowLatencyNotSentLowat = 8192;
 static constexpr int kLowLatencyUserTimeoutMs = 8000;
+static constexpr int kRelayUDPRecvBuf = 2 * 1024 * 1024;
+static constexpr int kRelayUDPSendBuf = 1 * 1024 * 1024;
 
 void qyproxy_set_bind_interface(const char* iface) {
     std::lock_guard<std::mutex> lock(g_bind_mu);
@@ -179,6 +193,21 @@ void qyproxy_protect_fd(int fd, int is_ipv6) {
         int user_timeout = kLowLatencyUserTimeoutMs;
         setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
 #endif
+    } else {
+        // UDP/KCP relay socket: raise kernel buffers to absorb multipath and
+        // KCP dup bursts without shrinking larger system defaults or touching
+        // TCP buffers (keeping TCP_NOTSENT_LOWAT effective).
+        int cur = 0;
+        socklen_t len = sizeof(cur);
+        if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &cur, &len) == 0 && cur < kRelayUDPRecvBuf) {
+            int rcvbuf = kRelayUDPRecvBuf;
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        }
+        len = sizeof(cur);
+        if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &cur, &len) == 0 && cur < kRelayUDPSendBuf) {
+            int sndbuf = kRelayUDPSendBuf;
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        }
     }
 #ifdef IPV6_TCLASS
     if (is_ipv6) {

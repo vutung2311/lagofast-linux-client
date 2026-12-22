@@ -262,6 +262,14 @@ func main() {
 			fmt.Println("Error: No active login session found. Please run 'lagofast login' first.")
 			return
 		}
+		if os.Geteuid() != 0 {
+			fmt.Println("Error: 'lagofast connect' requires root privileges for ip -batch routes, nftables, and lagofast.slice.")
+			fmt.Println("Use NetworkManager instead:")
+			fmt.Println("  nmcli connection up 'LagoFast-WWM'")
+			fmt.Println("Or run via pkexec:")
+			fmt.Printf("  pkexec env HOME=%s /usr/local/bin/lagofast %s\n", os.Getenv("HOME"), strings.Join(os.Args[1:], " "))
+			os.Exit(1)
+		}
 		captureMode, err := booster.ParseCaptureMode(*captureFlag)
 		if err != nil {
 			fmt.Printf("Error: %v\n", err)

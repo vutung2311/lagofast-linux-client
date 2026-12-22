@@ -644,7 +644,11 @@ func (s *PluginService) watchActiveTunnel(active *booster.ActiveTunnel) {
 	if err := active.Close(); err != nil {
 		log.Printf("[NM-LagoFast] Warning closing failed runtime tunnel: %v", err)
 	}
-	s.emitFailure(FailureConnectFailed)
+	reason := FailureConnectFailed
+	if errors.Is(ferr, booster.ErrAuthFailed) {
+		reason = FailureLoginFailed
+	}
+	s.emitFailure(reason)
 	s.releaseAndQuit(200 * time.Millisecond)
 }
 

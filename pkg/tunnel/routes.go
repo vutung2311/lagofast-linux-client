@@ -96,16 +96,20 @@ func SetupBypassRoutes(nodeIP string, bypassCIDRs []string) (func(), error) {
 	if err != nil {
 		return func() {}, err
 	}
+	return SetupBypassRoutesForGateway(nodeIP, bypassCIDRs, gw, dev), nil
+}
 
+// SetupBypassRoutesForGateway installs /32 bypass host routes using an explicit
+// gateway IP and physical interface, and binds QyProxy's outbound sockets to dev.
+func SetupBypassRoutesForGateway(nodeIP string, bypassCIDRs []string, gw, dev string) func() {
 	DefaultEngine.SetBindInterface(dev)
 
 	hosts := append([]string{nodeIP + "/32"}, bypassCIDRs...)
 	runIPBatch(RouteBatch("replace", hosts, gw, dev))
 
-	cleanup := func() {
+	return func() {
 		runIPBatch(RouteBatch("del", hosts, gw, dev))
 	}
-	return cleanup, nil
 }
 
 func filterValidTunCIDRs(nodeIP string, cidrs []string) []string {

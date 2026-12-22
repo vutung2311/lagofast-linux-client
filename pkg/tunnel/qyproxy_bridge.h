@@ -19,6 +19,10 @@ void qyproxy_protect_fd(int fd, int is_ipv6);
 // Returns 0 on success, or non-zero error code.
 int qyproxy_init(const char* lib_dir);
 
+// Optional callback receiving untruncated engine events from QyProxyClient::event_callback.
+typedef void (*qyproxy_event_cb_t)(int code, int sub, int value, const char* s1, const char* s2, const char* s3);
+void qyproxy_set_event_callback(qyproxy_event_cb_t cb);
+
 // Start the QyProxy client tunnel with the specified JSON configuration and TUN file descriptor.
 // Returns 0 on success, or non-zero error code.
 int qyproxy_start(const char* config_json, int tun_fd);

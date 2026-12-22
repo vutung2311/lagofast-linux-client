@@ -277,8 +277,33 @@ private slots:
             }
         }
 
-        m_statusLabel->setText(QStringLiteral("TUN (lagofast0): <b>%1</b><br/>Session: %2")
-            .arg(tunUp ? QStringLiteral("Active") : QStringLiteral("Idle"), sessionSummary));
+        QString telemetry;
+        if (tunUp) {
+            QFile sf(QStringLiteral("/run/lagofast/status.json"));
+            if (sf.open(QIODevice::ReadOnly)) {
+                const QJsonDocument sdoc = QJsonDocument::fromJson(sf.readAll());
+                if (sdoc.isObject()) {
+                    const QJsonObject so = sdoc.object();
+                    if (so.value(QStringLiteral("active")).toBool()) {
+                        const int gid = so.value(QStringLiteral("game_id")).toInt();
+                        const int trtt = so.value(QStringLiteral("tunnel_delay_ms")).toInt();
+                        const int tloss = so.value(QStringLiteral("tunnel_loss_pct")).toInt();
+                        const int mh = so.value(QStringLiteral("multihop_links")).toInt();
+                        const QString kcp = so.value(QStringLiteral("kcp_mode")).toString();
+                        const QString tmp = so.value(QStringLiteral("tcp_multipath")).toString();
+                        telemetry = QStringLiteral("<br/>Game %1 | %2ms (%3% loss) | KCP:%4 TCP:%5 | %6 link(s)")
+                            .arg(gid)
+                            .arg(trtt)
+                            .arg(tloss)
+                            .arg(kcp.toHtmlEscaped(), tmp.toHtmlEscaped())
+                            .arg(mh);
+                    }
+                }
+            }
+        }
+
+        m_statusLabel->setText(QStringLiteral("TUN (lagofast0): <b>%1</b><br/>Session: %2%3")
+            .arg(tunUp ? QStringLiteral("Active") : QStringLiteral("Idle"), sessionSummary, telemetry));
     }
 
 private:
