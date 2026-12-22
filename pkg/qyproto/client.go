@@ -37,6 +37,7 @@ func verifyQYRelayCert(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 type ControlClient struct {
 	conn net.Conn
 	wmu  sync.Mutex
+	rmu  sync.Mutex
 }
 
 // DialControl connects to a relay's plain TCP control port, sends a CPL Connect
@@ -123,6 +124,18 @@ func (c *ControlClient) SendHeartbeat() error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	return WriteCPLFrame(c.conn, CPLMsgHeartbeat, nil)
+}
+
+// ReadFrame reads, validates, and decrypts the next CPL frame from the control socket.
+func (c *ControlClient) ReadFrame() (byte, []byte, error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	return ReadCPLFrame(c.conn)
+}
+
+// SetReadDeadline sets the read deadline on the control socket.
+func (c *ControlClient) SetReadDeadline(t time.Time) error {
+	return c.conn.SetReadDeadline(t)
 }
 
 // Disconnect sends a best-effort CPL disconnect frame and closes the socket.

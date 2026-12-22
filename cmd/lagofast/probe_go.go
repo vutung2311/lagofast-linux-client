@@ -184,7 +184,14 @@ func runProbeGo(client *api.Client, session *model.UserSession, args []string) {
 	}
 
 	if ack.ConfigInfo != nil && len(ack.ConfigInfo.TCPDataPorts) > 0 {
-		dataAddr := net.JoinHostPort(chosen.PublicIP, strconv.Itoa(int(ack.ConfigInfo.TCPDataPorts[0])))
+		dataPort := ack.ConfigInfo.TCPDataPorts[0]
+		for _, p := range ack.ConfigInfo.TCPDataPorts {
+			if int(p) != entryPort {
+				dataPort = p
+				break
+			}
+		}
+		dataAddr := net.JoinHostPort(chosen.PublicIP, strconv.Itoa(int(dataPort)))
 		dataOpt := &qyproto.DataOption{
 			ConnectID: ack.ConnectID,
 			Token:     ack.ConfigInfo.DataToken,
@@ -231,6 +238,50 @@ func runProbeGo(client *api.Client, session *model.UserSession, args []string) {
 					fmt.Printf("  http probe read failed: %v\n", rerr)
 				} else {
 					fmt.Printf("  http probe reply: %s\n", strings.TrimSpace(line))
+				}
+			}
+		}
+	}
+
+	if ack.ConfigInfo != nil && len(ack.ConfigInfo.UDPDataPorts) > 0 {
+		udpAddr := net.JoinHostPort(chosen.PublicIP, strconv.Itoa(int(ack.ConfigInfo.UDPDataPorts[0])))
+		fmt.Printf("Probing pure-Go UDP data handshake -> %s (DNS query to 1.1.1.1:53)...\n", udpAddr)
+		uctx, ucancel := context.WithTimeout(context.Background(), 3*time.Second)
+		usess, uack, uerr := qyproto.DialDataUDP(uctx, udpAddr, &qyproto.DataOption{
+			ConnectID: ack.ConnectID,
+			Token:     ack.ConfigInfo.DataToken,
+			SrcIP:     "10.0.0.2",
+			SrcPort:   54322,
+			DstIP:     "1.1.1.1",
+			DstPort:   53,
+			MTU:       ack.ConfigInfo.MTU,
+			Area:      zoneFlag,
+		})
+		ucancel()
+		if uerr != nil {
+			fmt.Printf("DialDataUDP failed: %v\n", uerr)
+			if uack != nil {
+				fmt.Printf("  udp_data_ack: err=%v opt=%+v\n", uack.Error, uack.Option)
+			}
+		} else {
+			defer usess.Close()
+			fmt.Printf("UDP_DATA_SUCCESS (pure Go)!\n")
+			// Minimal DNS A-record query for one.one.one.one (id=0x1234).
+			dnsQuery := []byte{
+				0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				3, 'o', 'n', 'e', 3, 'o', 'n', 'e', 3, 'o', 'n', 'e', 3, 'o', 'n', 'e', 0,
+				0x00, 0x01, 0x00, 0x01,
+			}
+			if serr := usess.Send(net.IPv4(1, 1, 1, 1), 53, dnsQuery); serr != nil {
+				fmt.Printf("  dns probe send failed: %v\n", serr)
+			} else {
+				_ = usess.SetReadDeadline(time.Now().Add(2 * time.Second))
+				rbuf := make([]byte, 1500)
+				dip, dport, rpayload, rerr := usess.Recv(rbuf)
+				if rerr != nil {
+					fmt.Printf("  dns probe recv failed: %v\n", rerr)
+				} else {
+					fmt.Printf("  dns probe reply: from=%s:%d len=%d id=%02x%02x\n", dip, dport, len(rpayload), rpayload[0], rpayload[1])
 				}
 			}
 		}

@@ -1,0 +1,321 @@
+package qyproto
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math/rand"
+	"net"
+	"testing"
+	"time"
+)
+
+func TestUDPPacketCodec(t *testing.T) {
+	ip := net.IPv4(1, 1, 1, 1)
+	payload := []byte("dns-query-bytes")
+	pkt, err := EncodeUDPPacket(ip, 53, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHdr := []byte{0x80, 0x00, 0x35, 1, 1, 1, 1}
+	if !bytes.Equal(pkt[:UDPHeaderSize], wantHdr) {
+		t.Fatalf("header = %x, want %x", pkt[:UDPHeaderSize], wantHdr)
+	}
+
+	gotIP, gotPort, gotPayload, err := DecodeUDPPacket(pkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotIP.Equal(ip) || gotPort != 53 || !bytes.Equal(gotPayload, payload) {
+		t.Fatalf("decoded (%v, %d, %q), want (%v, 53, %q)", gotIP, gotPort, gotPayload, ip, payload)
+	}
+
+	if _, _, _, err := DecodeUDPPacket(pkt[:5]); !errors.Is(err, ErrBadUDPHeader) {
+		t.Fatalf("expected ErrBadUDPHeader on short pkt, got %v", err)
+	}
+	bad := append([]byte(nil), pkt...)
+	bad[0] = 0x40
+	if _, _, _, err := DecodeUDPPacket(bad); !errors.Is(err, ErrBadUDPHeader) {
+		t.Fatalf("expected ErrBadUDPHeader on bad tag, got %v", err)
+	}
+	if _, err := EncodeUDPPacket(net.ParseIP("2001:db8::1"), 53, payload); !errors.Is(err, ErrNotIPv4) {
+		t.Fatalf("expected ErrNotIPv4 on IPv6 addr, got %v", err)
+	}
+}
+
+func TestDialDataUDPRoundTrip(t *testing.T) {
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		// Handshake packet
+		n, raddr, err := srv.ReadFromUDP(buf)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		ver, payload, err := ReadDataFrame(bytes.NewReader(buf[:n]))
+		if err != nil || ver != DataVerPlain {
+			errCh <- errors.New("expected DataVerPlain UDP handshake")
+			return
+		}
+		var opt DataOption
+		if err := opt.Unmarshal(payload); err != nil {
+			errCh <- err
+			return
+		}
+		ack := &DataAck{Option: &DataOption{ConnectID: opt.ConnectID, Area: opt.Area, MTU: opt.MTU}}
+		ackFrame, err := EncodeDataFrame(DataVerPlain, ack.Marshal())
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if _, err := srv.WriteToUDP(ackFrame, raddr); err != nil {
+			errCh <- err
+			return
+		}
+
+		// Echo one 7-byte-framed UDP data packet
+		n, raddr, err = srv.ReadFromUDP(buf)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		dstIP, dstPort, data, err := DecodeUDPPacket(buf[:n])
+		if err != nil {
+			errCh <- err
+			return
+		}
+		if !dstIP.Equal(net.IPv4(1, 1, 1, 1)) || dstPort != 53 || string(data) != "hello-udp" {
+			errCh <- errors.New("unexpected UDP data payload")
+			return
+		}
+		reply, err := EncodeUDPPacket(dstIP, dstPort, []byte("udp-reply"))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		_, err = srv.WriteToUDP(reply, raddr)
+		errCh <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	sess, ack, err := DialDataUDP(ctx, srv.LocalAddr().String(), &DataOption{
+		ConnectID: "udp-sess",
+		Token:     "tok",
+		MTU:       1300,
+		Area:      "sg",
+	})
+	if err != nil {
+		t.Fatalf("DialDataUDP failed: %v", err)
+	}
+	defer sess.Close()
+	if ack.Option == nil || ack.Option.ConnectID != "udp-sess" || ack.Option.Area != "sg" {
+		t.Fatalf("unexpected UDP DataAck: %+v", ack)
+	}
+
+	if err := sess.Send(net.IPv4(1, 1, 1, 1), 53, []byte("hello-udp")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1500)
+	_ = sess.SetReadDeadline(time.Now().Add(time.Second))
+	gotIP, gotPort, gotData, err := sess.Recv(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotIP.Equal(net.IPv4(1, 1, 1, 1)) || gotPort != 53 || string(gotData) != "udp-reply" {
+		t.Fatalf("got (%v, %d, %q)", gotIP, gotPort, gotData)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("server error: %v", err)
+	}
+}
+
+func TestKCPLoopbackAndLossRecovery(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	var toB, toA [][]byte
+	const conv = 0x12345678
+
+	a := NewKCP(conv, func(pkt []byte) {
+		if rng.Intn(100) < 15 {
+			return // 15% simulated drop
+		}
+		toB = append(toB, append([]byte(nil), pkt...))
+	})
+	b := NewKCP(conv, func(pkt []byte) {
+		if rng.Intn(100) < 15 {
+			return // 15% simulated drop
+		}
+		toA = append(toA, append([]byte(nil), pkt...))
+	})
+	a.NoDelay(1, 10, 2, 1)
+	b.NoDelay(1, 10, 2, 1)
+	a.WndSize(128, 128)
+	b.WndSize(128, 128)
+	a.SetMTU(1300)
+	b.SetMTU(1300)
+
+	const totalBytes = 32 * 1024
+	const chunkSize = 1024
+	want := make([]byte, totalBytes)
+	for i := range want {
+		want[i] = byte(i*17 + 3)
+	}
+	for off := 0; off < totalBytes; off += chunkSize {
+		if rc := a.Send(want[off : off+chunkSize]); rc != 0 {
+			t.Fatalf("Send failed at %d: %d", off, rc)
+		}
+	}
+
+	var got []byte
+	recvBuf := make([]byte, 4096)
+	var now uint32 = 1000
+	for step := 0; step < 2000 && len(got) < totalBytes; step++ {
+		now += 10
+		a.Update(now)
+		b.Update(now)
+
+		// Deliver packets with simulated ~10ms latency (next tick).
+		inB := toB
+		toB = nil
+		for _, p := range inB {
+			b.Input(p)
+		}
+		inA := toA
+		toA = nil
+		for _, p := range inA {
+			a.Input(p)
+		}
+
+		for {
+			n := b.Recv(recvBuf)
+			if n < 0 {
+				break
+			}
+			got = append(got, recvBuf[:n]...)
+		}
+	}
+	// Run a few more ticks so final ACKs reach A and SRTT updates.
+	for step := 0; step < 20; step++ {
+		now += 10
+		a.Update(now)
+		b.Update(now)
+		inA := toA
+		toA = nil
+		for _, p := range inA {
+			a.Input(p)
+		}
+	}
+
+	if !bytes.Equal(got, want) {
+		t.Fatalf("KCP transfer mismatch: got %d bytes, want %d bytes", len(got), len(want))
+	}
+	if a.SRTT() <= 0 {
+		t.Fatalf("expected positive SRTT after ACKed transfer, got %v", a.SRTT())
+	}
+}
+
+func TestMultiLinkPoolFailover(t *testing.T) {
+	startMockControl := func(nodeID uint32, connectID string, hbDelay time.Duration, ackHB bool) (string, *LinkSession, func()) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					mt, _, err := ReadCPLFrame(c)
+					if err != nil || mt != CPLMsgConnect {
+						return
+					}
+					ack := &ConnectAck{
+						Type:      3,
+						NodeID:    nodeID,
+						ConnectID: connectID,
+						ConfigInfo: &ConfigInfo{
+							MTU:               1300,
+							HeartbeatInterval: 1,
+							HeartbeatMaxTimes: 2,
+							DataToken:         "tok-" + connectID,
+						},
+					}
+					if err := WriteCPLFrame(c, CPLMsgConnectAck, ack.Marshal()); err != nil {
+						return
+					}
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						t2, _, err := ReadCPLFrame(c)
+						if err != nil {
+							return
+						}
+						if t2 == CPLMsgHeartbeat && ackHB {
+							if hbDelay > 0 {
+								time.Sleep(hbDelay)
+							}
+							_ = WriteCPLFrame(c, CPLMsgHeartbeatAck, nil)
+						} else if t2 == CPLMsgDisconnect {
+							return
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cc, ack, err := DialControl(ctx, ln.Addr().String(), &Connect{Type: 1, Version: "1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls := NewLinkSession(ln.Addr().String(), cc, ack)
+		return ln.Addr().String(), ls, func() {
+			close(stop)
+			_ = ln.Close()
+		}
+	}
+
+	_, primary, closePrimary := startMockControl(1, "primary", 5*time.Millisecond, true)
+	defer closePrimary()
+	_, backup, closeBackup := startMockControl(2, "backup", 40*time.Millisecond, true)
+	defer closeBackup()
+
+	pool := NewMultiLinkPool(primary, backup)
+	defer pool.Close()
+
+	// Send initial heartbeats so RTT is measured on both links.
+	primary.SendHeartbeatNow()
+	backup.SendHeartbeatNow()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if primary.Metrics().RTT > 0 && backup.Metrics().RTT > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active := pool.ActiveLink(); active == nil || active.Ack().ConnectID != "primary" {
+		t.Fatalf("expected primary as active link initially, got %+v", active)
+	}
+
+	// Simulate primary failure by closing it.
+	_ = primary.Close()
+	if active := pool.ActiveLink(); active == nil || active.Ack().ConnectID != "backup" {
+		t.Fatalf("expected failover to backup after primary close, got %+v", active)
+	}
+}
