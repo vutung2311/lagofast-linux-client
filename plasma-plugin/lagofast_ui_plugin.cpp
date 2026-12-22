@@ -86,6 +86,13 @@ public:
         m_kcpCombo->addItem(QStringLiteral("Off (UDP tunnel only)"), QStringLiteral("off"));
         form->addRow(QStringLiteral("KCP tunnel:"), m_kcpCombo);
 
+        m_tcpMultipathCombo = new QComboBox(this);
+        m_tcpMultipathCombo->addItem(QStringLiteral("Auto (1 TCP + 1 KCP/UDP)"), QStringLiteral(""));
+        m_tcpMultipathCombo->addItem(QStringLiteral("Dual (2 TCP + 1 KCP/UDP)"), QStringLiteral("dual"));
+        m_tcpMultipathCombo->addItem(QStringLiteral("TCP only (2 parallel TCP)"), QStringLiteral("tcp2"));
+        m_tcpMultipathCombo->addItem(QStringLiteral("Off (single TCP link)"), QStringLiteral("off"));
+        form->addRow(QStringLiteral("TCP multipath:"), m_tcpMultipathCombo);
+
         m_captureCombo = new QComboBox(this);
         m_captureCombo->addItem(QStringLiteral("Game processes only (game)"), QStringLiteral("game"));
         m_captureCombo->addItem(QStringLiteral("All processes (all)"), QStringLiteral("all"));
@@ -120,6 +127,7 @@ public:
             m_nodeIpEdit->clear();
             m_multiHopCombo->setCurrentIndex(0);
             m_kcpCombo->setCurrentIndex(0);
+            m_tcpMultipathCombo->setCurrentIndex(0);
             m_captureCombo->setCurrentIndex(0);
             m_gameNamesEdit->clear();
             m_gamePathsEdit->clear();
@@ -131,7 +139,8 @@ public:
             const QString &k = it.key();
             if (k != QStringLiteral("game_id") && k != QStringLiteral("zone_id") &&
                 k != QStringLiteral("node_ip") && k != QStringLiteral("multihop") &&
-                k != QStringLiteral("kcp") && k != QStringLiteral("capture") &&
+                k != QStringLiteral("kcp") && k != QStringLiteral("tcp_multipath") &&
+                k != QStringLiteral("capture") &&
                 k != QStringLiteral("game_names") && k != QStringLiteral("game_paths")) {
                 m_extraData.insert(k, it.value());
             }
@@ -174,6 +183,18 @@ public:
             m_kcpCombo->setCurrentIndex(m_kcpCombo->findData(QStringLiteral("auto")));
         }
 
+        const QString tmp = data.value(QStringLiteral("tcp_multipath")).trimmed().toLower();
+        if (tmp == QStringLiteral("dual") || tmp == QStringLiteral("2+1")) {
+            m_tcpMultipathCombo->setCurrentIndex(m_tcpMultipathCombo->findData(QStringLiteral("dual")));
+        } else if (tmp == QStringLiteral("tcp2") || tmp == QStringLiteral("tcp")) {
+            m_tcpMultipathCombo->setCurrentIndex(m_tcpMultipathCombo->findData(QStringLiteral("tcp2")));
+        } else if (tmp == QStringLiteral("off") || tmp == QStringLiteral("false") ||
+                   tmp == QStringLiteral("0") || tmp == QStringLiteral("no")) {
+            m_tcpMultipathCombo->setCurrentIndex(m_tcpMultipathCombo->findData(QStringLiteral("off")));
+        } else {
+            m_tcpMultipathCombo->setCurrentIndex(0);
+        }
+
         const QString capture = data.value(QStringLiteral("capture")).trimmed().toLower();
         if (capture == QStringLiteral("all") || capture == QStringLiteral("system") ||
             capture == QStringLiteral("global")) {
@@ -210,6 +231,10 @@ public:
             data.insert(QStringLiteral("multihop"), multihop);
         }
         data.insert(QStringLiteral("kcp"), m_kcpCombo->currentData().toString());
+        const QString tcpMultipath = m_tcpMultipathCombo->currentData().toString();
+        if (!tcpMultipath.isEmpty()) {
+            data.insert(QStringLiteral("tcp_multipath"), tcpMultipath);
+        }
         data.insert(QStringLiteral("capture"), m_captureCombo->currentData().toString());
 
         const QString gameNames = m_gameNamesEdit->text().trimmed();
@@ -264,6 +289,7 @@ private:
     QLineEdit *m_nodeIpEdit = nullptr;
     QComboBox *m_multiHopCombo = nullptr;
     QComboBox *m_kcpCombo = nullptr;
+    QComboBox *m_tcpMultipathCombo = nullptr;
     QComboBox *m_captureCombo = nullptr;
     QLineEdit *m_gameNamesEdit = nullptr;
     QLineEdit *m_gamePathsEdit = nullptr;

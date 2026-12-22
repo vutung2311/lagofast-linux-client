@@ -163,3 +163,91 @@ func TestFormatKCPMetricsJSON(t *testing.T) {
 	checkPayload(FormatKCPMetricsJSON(math.NaN(), 150), 0, 100)
 	checkPayload(FormatKCPMetricsJSON(math.Inf(1), math.Inf(-1)), 0, 0)
 }
+
+func TestParseTCPMultipathMode(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    TCPMultipathMode
+		wantErr bool
+	}{
+		{"", TCPMultipathKCP, false},
+		{"auto", TCPMultipathKCP, false},
+		{"kcp", TCPMultipathKCP, false},
+		{"on", TCPMultipathKCP, false},
+		{"true", TCPMultipathKCP, false},
+		{"1", TCPMultipathKCP, false},
+		{"yes", TCPMultipathKCP, false},
+		{"dual", TCPMultipathDual, false},
+		{"2+1", TCPMultipathDual, false},
+		{"tcp2", TCPMultipathTCP2, false},
+		{"TCP", TCPMultipathTCP2, false},
+		{"off", TCPMultipathOff, false},
+		{"false", TCPMultipathOff, false},
+		{"0", TCPMultipathOff, false},
+		{"no", TCPMultipathOff, false},
+		{"bogus", "", true},
+	}
+	for _, tc := range cases {
+		got, err := ParseTCPMultipathMode(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ParseTCPMultipathMode(%q) = %q, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("ParseTCPMultipathMode(%q) = (%q, %v), want %q", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestEffectiveTCPMultipathAndGameConfig(t *testing.T) {
+	// Default auto mode with KCP on => 1 TCP + 1 KCP/UDP + nodelay=true.
+	cfgAuto := BuildGameConfigWithKCP(nil, KCPConfig{Mode: KCPModeAuto})
+	if cfgAuto["nodelay"] != true {
+		t.Fatalf("expected nodelay=true, got %v", cfgAuto["nodelay"])
+	}
+	ht := cfgAuto["hop_tcp_session"].(map[string]interface{})
+	if ht["tcp_session_size"] != 1 || ht["udp_session_size"] != 1 {
+		t.Fatalf("expected hop_tcp_session={1,1}, got %+v", ht)
+	}
+
+	// Dual preset => 2 TCP + 1 KCP/UDP.
+	cfgDual := BuildGameConfigWithKCP(nil, KCPConfig{Mode: KCPModeAuto, TCPMultipath: TCPMultipathDual})
+	htDual := cfgDual["hop_tcp_session"].(map[string]interface{})
+	if htDual["tcp_session_size"] != 2 || htDual["udp_session_size"] != 1 {
+		t.Fatalf("expected dual hop_tcp_session={2,1}, got %+v", htDual)
+	}
+
+	// TCP2 preset => 2 TCP + 0 UDP.
+	cfgTCP2 := BuildGameConfigWithKCP(nil, KCPConfig{Mode: KCPModeAuto, TCPMultipath: TCPMultipathTCP2})
+	htTCP2 := cfgTCP2["hop_tcp_session"].(map[string]interface{})
+	if htTCP2["tcp_session_size"] != 2 || htTCP2["udp_session_size"] != 0 {
+		t.Fatalf("expected tcp2 hop_tcp_session={2,0}, got %+v", htTCP2)
+	}
+
+	// Explicit UDP sessions > 0 with TCP off enforces tcp_session_size >= 1.
+	mode, tcpSz, udpSz := (KCPConfig{Mode: KCPModeOff, UDPSessions: 9}).EffectiveTCPMultipath()
+	if mode != TCPMultipathOff || tcpSz != 1 || udpSz != MaxTCPMultipathLinks {
+		t.Fatalf("got (%q, %d, %d), want (off, 1, %d)", mode, tcpSz, udpSz, MaxTCPMultipathLinks)
+	}
+
+	// KCPModeOff defaults hop_tcp_session omitted, while nodelay stays true.
+	cfgOff := BuildGameConfigWithKCP(map[string]interface{}{
+		"qyproxy_game_config": map[string]interface{}{
+			"hop_tcp_session": map[string]interface{}{"tcp_session_size": 2, "udp_session_size": 1},
+		},
+	}, KCPConfig{Mode: KCPModeOff})
+	if cfgOff["nodelay"] != true {
+		t.Fatalf("expected nodelay=true even when KCP off, got %v", cfgOff["nodelay"])
+	}
+	if _, ok := cfgOff["hop_tcp_session"]; ok {
+		t.Fatalf("expected hop_tcp_session omitted when KCPModeOff, got %+v", cfgOff["hop_tcp_session"])
+	}
+
+	// Explicit TCPMultipathOff with KCP on omits hop_tcp_session.
+	cfgExplicitOff := BuildGameConfigWithKCP(nil, KCPConfig{Mode: KCPModeAuto, TCPMultipath: TCPMultipathOff})
+	if _, ok := cfgExplicitOff["hop_tcp_session"]; ok {
+		t.Fatalf("expected hop_tcp_session omitted when TCPMultipathOff, got %+v", cfgExplicitOff["hop_tcp_session"])
+	}
+}

@@ -97,11 +97,12 @@ func TestBuildTunnelConfig(t *testing.T) {
 	}
 
 	forceCfg := BuildTunnelConfig(TunnelConfigParams{
-		NodeIP:     "1.2.3.4",
-		NodePort:   9993,
-		GameID:     1,
-		KCPMode:    tunnel.KCPModeForce,
-		KCPTunnels: 4,
+		NodeIP:       "1.2.3.4",
+		NodePort:     9993,
+		GameID:       1,
+		KCPMode:      tunnel.KCPModeForce,
+		KCPTunnels:   4,
+		TCPMultipath: tunnel.TCPMultipathDual,
 	})
 	forceGC := forceCfg["customProfile"].(map[string]interface{})["qyproxy_game_config"].(map[string]interface{})
 	if forceGC["tunnelCount"] != 4 {
@@ -109,6 +110,13 @@ func TestBuildTunnelConfig(t *testing.T) {
 	}
 	if forceGC["kcpDupRulers"].(map[string]interface{})["fixedDup"] != 1 {
 		t.Fatalf("expected fixedDup=1 for KCPModeForce, got %+v", forceGC["kcpDupRulers"])
+	}
+	if forceGC["nodelay"] != true {
+		t.Fatalf("expected nodelay=true, got %+v", forceGC)
+	}
+	ht := forceGC["hop_tcp_session"].(map[string]interface{})
+	if ht["tcp_session_size"] != 2 || ht["udp_session_size"] != 1 {
+		t.Fatalf("expected hop_tcp_session={2,1} for dual, got %+v", ht)
 	}
 
 	noMH := BuildTunnelConfig(TunnelConfigParams{NodeIP: "1.2.3.4", NodePort: 9993, GameID: 1, KCP: false})

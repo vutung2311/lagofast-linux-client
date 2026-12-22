@@ -36,7 +36,7 @@ func TestParseVPNOptions(t *testing.T) {
 		}
 		o := prof.Options
 		if o.GameID != 54758 || o.ZoneID != 45983 || o.MultiHopMaxLinks != 2 || !o.KCP ||
-			o.KCPMode != tunnel.KCPModeAuto || o.KCPTunnels != 0 ||
+			o.KCPMode != tunnel.KCPModeAuto || o.KCPTunnels != 0 || o.TCPMultipath != "" ||
 			o.Capture != booster.CaptureGame || o.TunName != tunnel.DefaultTunName || o.MTU != tunnel.DefaultMTU {
 			t.Fatalf("unexpected defaults: %+v", o)
 		}
@@ -50,9 +50,10 @@ func TestParseVPNOptions(t *testing.T) {
 					"zone_id":     "1234",
 					"node_ip":     "150.109.94.71",
 					"multihop":    "1",
-					"kcp":         "off",
-					"kcp_tunnels": "4",
-					"capture":     "all",
+					"kcp":           "off",
+					"kcp_tunnels":   "4",
+					"tcp_multipath": "dual",
+					"capture":       "all",
 					"game_names":  "cs2.exe;hl2.exe",
 					"game_paths":  "/games/cs2.sh;/opt/cs2",
 					"tun_name":    "lagofast1",
@@ -73,6 +74,7 @@ func TestParseVPNOptions(t *testing.T) {
 		o := prof.Options
 		if o.GameID != 39900 || o.ZoneID != 1234 || o.NodeIP != "150.109.94.71" ||
 			o.MultiHopMaxLinks != 1 || o.KCP || o.KCPMode != tunnel.KCPModeOff || o.KCPTunnels != 4 ||
+			o.TCPMultipath != tunnel.TCPMultipathDual ||
 			o.Capture != booster.CaptureAll ||
 			o.TunName != "lagofast1" || o.MTU != 1400 {
 			t.Fatalf("unexpected overrides: %+v", o)
@@ -117,6 +119,7 @@ func TestParseVPNOptions(t *testing.T) {
 			{"kcp_tunnels": "0"},
 			{"kcp_tunnels": "7"},
 			{"kcp_tunnels": "abc"},
+			{"tcp_multipath": "bogus"},
 		}
 		for _, data := range badCases {
 			conn := map[string]map[string]dbus.Variant{

@@ -29,17 +29,56 @@ const (
 )
 
 const (
-	DefaultKCPTunnelCount   = 3
-	MinKCPTunnelCount       = 1
-	MaxKCPTunnelCount       = 6
-	DefaultKCPAliveDeadline = 30
+	DefaultKCPTunnelCount       = 3
+	MinKCPTunnelCount           = 1
+	MaxKCPTunnelCount           = 6
+	DefaultKCPAliveDeadline     = 30
+	DefaultTCPMultipathTCPLinks = 1
+	DefaultTCPMultipathUDPLinks = 1
+	MaxTCPMultipathLinks        = 4
 )
 
-// KCPConfig specifies client-side QyProxy KCP behavior and tunnel pool sizing.
+// TCPMultipathMode configures QyProxy's HopTransportTcp (hop_tcp_session),
+// racing a TCP stream across parallel TCP and TCP-over-KCP-UDP links with
+// deduplication and reordering in processOutOfOrderBuffer.
+type TCPMultipathMode string
+
+const (
+	// TCPMultipathKCP opens 1 TCP + 1 KCP/UDP link.
+	TCPMultipathKCP TCPMultipathMode = "kcp"
+	// TCPMultipathDual opens 2 TCP + 1 KCP/UDP links.
+	TCPMultipathDual TCPMultipathMode = "dual"
+	// TCPMultipathTCP2 opens 2 parallel TCP links (no UDP/KCP leg).
+	TCPMultipathTCP2 TCPMultipathMode = "tcp2"
+	// TCPMultipathOff uses a single standard HopTunnelTcp connection.
+	TCPMultipathOff TCPMultipathMode = "off"
+)
+
+// ParseTCPMultipathMode parses a CLI, NetworkManager, or UI tcp_multipath value.
+func ParseTCPMultipathMode(raw string) (TCPMultipathMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto", "kcp", "on", "true", "1", "yes":
+		return TCPMultipathKCP, nil
+	case "dual", "2+1":
+		return TCPMultipathDual, nil
+	case "tcp2", "tcp":
+		return TCPMultipathTCP2, nil
+	case "off", "false", "0", "no":
+		return TCPMultipathOff, nil
+	default:
+		return "", fmt.Errorf("invalid tcp_multipath mode %q (expected kcp, dual, tcp2, or off)", raw)
+	}
+}
+
+// KCPConfig specifies client-side QyProxy KCP behavior, tunnel pool sizing,
+// and TCP multipath (hop_tcp_session) configuration.
 type KCPConfig struct {
 	Mode          KCPMode
-	TunnelCount   int // 0 preserves valid server tuning or defaults to DefaultKCPTunnelCount
-	AliveDeadline int // 0 preserves valid server tuning or defaults to DefaultKCPAliveDeadline
+	TunnelCount   int              // 0 preserves valid server tuning or defaults to DefaultKCPTunnelCount
+	AliveDeadline int              // 0 preserves valid server tuning or defaults to DefaultKCPAliveDeadline
+	TCPMultipath  TCPMultipathMode // empty defaults to TCPMultipathKCP when Mode != KCPModeOff, else TCPMultipathOff
+	TCPSessions   int              // optional explicit override clamped [0, MaxTCPMultipathLinks]
+	UDPSessions   int              // optional explicit override clamped [0, MaxTCPMultipathLinks]
 }
 
 // Normalize returns a canonical copy of KCPConfig with defaults and bounds applied.
@@ -64,7 +103,65 @@ func (c KCPConfig) Normalize() KCPConfig {
 			out.TunnelCount = MaxKCPTunnelCount
 		}
 	}
+	switch strings.ToLower(strings.TrimSpace(string(out.TCPMultipath))) {
+	case "":
+		out.TCPMultipath = ""
+	case string(TCPMultipathKCP):
+		out.TCPMultipath = TCPMultipathKCP
+	case string(TCPMultipathDual):
+		out.TCPMultipath = TCPMultipathDual
+	case string(TCPMultipathTCP2):
+		out.TCPMultipath = TCPMultipathTCP2
+	case string(TCPMultipathOff):
+		out.TCPMultipath = TCPMultipathOff
+	}
+	if out.TCPSessions > MaxTCPMultipathLinks {
+		out.TCPSessions = MaxTCPMultipathLinks
+	} else if out.TCPSessions < 0 {
+		out.TCPSessions = 0
+	}
+	if out.UDPSessions > MaxTCPMultipathLinks {
+		out.UDPSessions = MaxTCPMultipathLinks
+	} else if out.UDPSessions < 0 {
+		out.UDPSessions = 0
+	}
 	return out
+}
+
+// EffectiveTCPMultipath resolves the TCP multipath preset and link counts
+// for QyProxy's hop_tcp_session config.
+func (c KCPConfig) EffectiveTCPMultipath() (mode TCPMultipathMode, tcpSize, udpSize int) {
+	n := c.Normalize()
+	mode = n.TCPMultipath
+	if mode == "" {
+		if n.Mode != KCPModeOff {
+			mode = TCPMultipathKCP
+		} else {
+			mode = TCPMultipathOff
+		}
+	}
+	switch mode {
+	case TCPMultipathKCP:
+		tcpSize, udpSize = DefaultTCPMultipathTCPLinks, DefaultTCPMultipathUDPLinks
+	case TCPMultipathDual:
+		tcpSize, udpSize = 2, 1
+	case TCPMultipathTCP2:
+		tcpSize, udpSize = 2, 0
+	default:
+		mode = TCPMultipathOff
+		tcpSize, udpSize = 0, 0
+	}
+	if n.TCPSessions > 0 {
+		tcpSize = n.TCPSessions
+	}
+	if n.UDPSessions > 0 {
+		udpSize = n.UDPSessions
+	}
+	if udpSize > 0 && tcpSize == 0 {
+		// HopControlSession::connect only enters createMultiTcpTransport when tcp_session_size > 0.
+		tcpSize = 1
+	}
+	return mode, tcpSize, udpSize
 }
 
 // Enabled reports whether KCP should be active.
@@ -213,6 +310,19 @@ func BuildGameConfigWithKCP(acctCustom map[string]interface{}, kcpCfg KCPConfig)
 				"rulers":   rulers,
 			}
 		}
+	}
+
+	// Always request TCP_NODELAY in GameSessionConfigVO (used by HopTunnelTcp,
+	// MultiLinkTcp, and MultiLinkTlsOverTcp).
+	gameConfig["nodelay"] = true
+
+	if _, tcpSize, udpSize := cfg.EffectiveTCPMultipath(); tcpSize > 0 {
+		gameConfig["hop_tcp_session"] = map[string]interface{}{
+			"tcp_session_size": tcpSize,
+			"udp_session_size": udpSize,
+		}
+	} else {
+		delete(gameConfig, "hop_tcp_session")
 	}
 
 	// For PC games connecting directly by IP rather than DNS fake-IP,

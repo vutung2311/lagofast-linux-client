@@ -339,6 +339,15 @@ func parseVPNOptions(connection map[string]map[string]dbus.Variant) (vpnProfile,
 		kcpTunnels = parsedKT
 	}
 
+	var tcpMultipath tunnel.TCPMultipathMode
+	if rawTMP, ok := vpnSetting(vpnData, "tcp_multipath"); ok && strings.TrimSpace(rawTMP) != "" {
+		parsedTMP, err := tunnel.ParseTCPMultipathMode(rawTMP)
+		if err != nil {
+			return vpnProfile{}, err
+		}
+		tcpMultipath = parsedTMP
+	}
+
 	rawCapture, _ := vpnSetting(vpnData, "capture")
 	capture, err := booster.ParseCaptureMode(rawCapture)
 	if err != nil {
@@ -376,6 +385,7 @@ func parseVPNOptions(connection map[string]map[string]dbus.Variant) (vpnProfile,
 			KCP:              kcpMode != tunnel.KCPModeOff,
 			KCPMode:          kcpMode,
 			KCPTunnels:       kcpTunnels,
+			TCPMultipath:     tcpMultipath,
 			Capture:          capture,
 			GameNames:        splitSemicolonList(rawNames),
 			GamePaths:        splitSemicolonList(rawPaths),

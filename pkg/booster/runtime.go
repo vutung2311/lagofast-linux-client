@@ -39,6 +39,7 @@ type Options struct {
 	KCP              bool
 	KCPMode          tunnel.KCPMode
 	KCPTunnels       int
+	TCPMultipath     tunnel.TCPMultipathMode
 	Capture          CaptureMode
 	GameNames        []string
 	GamePaths        []string
@@ -58,6 +59,9 @@ type TunnelInfo struct {
 	MultiHopSummary string
 	KCPMode         tunnel.KCPMode
 	KCPTunnels      int
+	TCPMultipath    tunnel.TCPMultipathMode
+	TCPSessions     int
+	UDPSessions     int
 	TunName         string
 	TunIP           net.IP
 	PrefixLen       int
@@ -86,12 +90,13 @@ type TunnelConfigParams struct {
 	GameID      int
 	AcctCustom  map[string]interface{}
 	KCP         bool
-	KCPMode     tunnel.KCPMode
-	KCPTunnels  int
-	MultiLinks  []map[string]interface{}
+	KCPMode      tunnel.KCPMode
+	KCPTunnels   int
+	TCPMultipath tunnel.TCPMultipathMode
+	MultiLinks   []map[string]interface{}
 }
 
-func resolveKCPConfig(mode tunnel.KCPMode, enabled bool, tunnels int) tunnel.KCPConfig {
+func resolveKCPConfig(mode tunnel.KCPMode, enabled bool, tunnels int, tcpMultipath tunnel.TCPMultipathMode) tunnel.KCPConfig {
 	resolved := mode
 	if strings.TrimSpace(string(resolved)) == "" {
 		if enabled {
@@ -101,8 +106,9 @@ func resolveKCPConfig(mode tunnel.KCPMode, enabled bool, tunnels int) tunnel.KCP
 		}
 	}
 	return tunnel.KCPConfig{
-		Mode:        resolved,
-		TunnelCount: tunnels,
+		Mode:         resolved,
+		TunnelCount:  tunnels,
+		TCPMultipath: tcpMultipath,
 	}.Normalize()
 }
 
@@ -136,7 +142,7 @@ func BuildTunnelConfig(p TunnelConfigParams) map[string]interface{} {
 		tunName = tunnel.DefaultTunName
 	}
 
-	gameConfig := tunnel.BuildGameConfigWithKCP(p.AcctCustom, resolveKCPConfig(p.KCPMode, p.KCP, p.KCPTunnels))
+	gameConfig := tunnel.BuildGameConfigWithKCP(p.AcctCustom, resolveKCPConfig(p.KCPMode, p.KCP, p.KCPTunnels, p.TCPMultipath))
 	cfg := map[string]interface{}{
 		"server": map[string]interface{}{
 			"address": p.NodeIP,
@@ -322,7 +328,8 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	if mode == "" {
 		mode = CaptureGame
 	}
-	kcpCfg := resolveKCPConfig(opts.KCPMode, opts.KCP, opts.KCPTunnels)
+	kcpCfg := resolveKCPConfig(opts.KCPMode, opts.KCP, opts.KCPTunnels, opts.TCPMultipath)
+	tcpMPMode, tcpSessions, udpSessions := kcpCfg.EffectiveTCPMultipath()
 
 	type acctResult struct {
 		detail *model.AcctDetailAllResponse
@@ -496,6 +503,9 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 			NodeRTT:         nodeRTT,
 			KCPMode:         kcpCfg.Mode,
 			KCPTunnels:      kcpCfg.EffectiveTunnelCount(),
+			TCPMultipath:    tcpMPMode,
+			TCPSessions:     tcpSessions,
+			UDPSessions:     udpSessions,
 			TunName:         tunName,
 			PrefixLen:       24,
 			MTU:             mtu,
@@ -609,11 +619,12 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		ZoneFlag:    zoneFlag,
 		TunName:     tunDev.Name,
 		GameID:      opts.GameID,
-		AcctCustom:  acctCustom,
-		KCP:         kcpCfg.Enabled(),
-		KCPMode:     kcpCfg.Mode,
-		KCPTunnels:  kcpCfg.TunnelCount,
-		MultiLinks:  mhLinks,
+		AcctCustom:   acctCustom,
+		KCP:          kcpCfg.Enabled(),
+		KCPMode:      kcpCfg.Mode,
+		KCPTunnels:   kcpCfg.TunnelCount,
+		TCPMultipath: tcpMPMode,
+		MultiLinks:   mhLinks,
 	})
 	cfgBytes, err := json.Marshal(tunnelCfg)
 	if err != nil {

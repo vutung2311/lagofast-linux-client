@@ -247,6 +247,7 @@ func main() {
 		kcpFlag := kcpModeFlag(tunnel.KCPModeAuto)
 		connCmd.Var(&kcpFlag, "kcp", "KCP mode: auto, force (1x ARQ), dup2 (2x redundant), or off")
 		kcpTunnels := connCmd.Int("kcp-tunnels", 0, "Number of pooled KCP tunnel connections (1-6, 0=auto/3)")
+		tcpMultipathFlag := connCmd.String("tcp-multipath", "", "TCP multipath mode (hop_tcp_session): kcp (1 TCP + 1 KCP/UDP), dual (2 TCP + 1 KCP/UDP), tcp2 (2 TCP), or off (empty=auto)")
 		captureFlag := connCmd.String("capture", "game", "Capture scope: game (only game processes) or all (all traffic to game CIDRs)")
 		var gameNames, gamePaths stringList
 		connCmd.Var(&gameNames, "game-name", "Extra executable name to capture (repeatable, e.g. wwm.exe)")
@@ -269,6 +270,15 @@ func main() {
 		if *kcpTunnels != 0 && (*kcpTunnels < tunnel.MinKCPTunnelCount || *kcpTunnels > tunnel.MaxKCPTunnelCount) {
 			fmt.Printf("Error: -kcp-tunnels must be 0 or between %d and %d\n", tunnel.MinKCPTunnelCount, tunnel.MaxKCPTunnelCount)
 			return
+		}
+		var tcpMultipath tunnel.TCPMultipathMode
+		if strings.TrimSpace(*tcpMultipathFlag) != "" {
+			parsed, terr := tunnel.ParseTCPMultipathMode(*tcpMultipathFlag)
+			if terr != nil {
+				fmt.Printf("Error: %v\n", terr)
+				return
+			}
+			tcpMultipath = parsed
 		}
 		kcpMode := tunnel.KCPMode(kcpFlag)
 
@@ -295,6 +305,7 @@ func main() {
 			KCP:              kcpMode != tunnel.KCPModeOff,
 			KCPMode:          kcpMode,
 			KCPTunnels:       *kcpTunnels,
+			TCPMultipath:     tcpMultipath,
 			Capture:          captureMode,
 			GameNames:        gameNames,
 			GamePaths:        gamePaths,
@@ -321,6 +332,11 @@ func main() {
 			fmt.Println("KCP:        off")
 		} else {
 			fmt.Printf("KCP:        %s (%d pooled tunnels)\n", info.KCPMode, info.KCPTunnels)
+		}
+		if info.TCPSessions > 0 {
+			fmt.Printf("TCP:        multipath %s (%d TCP + %d KCP/UDP)\n", info.TCPMultipath, info.TCPSessions, info.UDPSessions)
+		} else {
+			fmt.Println("TCP:        single-link (nodelay)")
 		}
 		printCaptureBanner(info)
 		fmt.Println("LagoFast GPN connected. Press Ctrl+C to terminate.")
@@ -400,6 +416,7 @@ func main() {
 		kcpFlag := kcpModeFlag(tunnel.KCPModeAuto)
 		nmAddCmd.Var(&kcpFlag, "kcp", "KCP mode: auto, force (1x ARQ), dup2 (2x redundant), or off")
 		kcpTunnels := nmAddCmd.Int("kcp-tunnels", 0, "Number of pooled KCP tunnel connections (1-6, 0=auto/3)")
+		tcpMultipathFlag := nmAddCmd.String("tcp-multipath", "", "TCP multipath mode (hop_tcp_session): kcp, dual, tcp2, or off (empty=auto)")
 		captureFlag := nmAddCmd.String("capture", "game", "Capture scope: game (only game processes) or all")
 		var gameNames, gamePaths stringList
 		nmAddCmd.Var(&gameNames, "game-name", "Extra executable name to capture (repeatable)")
@@ -414,6 +431,15 @@ func main() {
 		if *kcpTunnels != 0 && (*kcpTunnels < tunnel.MinKCPTunnelCount || *kcpTunnels > tunnel.MaxKCPTunnelCount) {
 			fmt.Printf("Error: -kcp-tunnels must be 0 or between %d and %d\n", tunnel.MinKCPTunnelCount, tunnel.MaxKCPTunnelCount)
 			return
+		}
+		var tcpMultipath tunnel.TCPMultipathMode
+		if strings.TrimSpace(*tcpMultipathFlag) != "" {
+			parsed, terr := tunnel.ParseTCPMultipathMode(*tcpMultipathFlag)
+			if terr != nil {
+				fmt.Printf("Error: %v\n", terr)
+				return
+			}
+			tcpMultipath = parsed
 		}
 		kcpMode := tunnel.KCPMode(kcpFlag)
 		for _, v := range append(append([]string(nil), gameNames...), gamePaths...) {
@@ -448,6 +474,9 @@ func main() {
 		}
 		if *kcpTunnels > 0 {
 			vpnParts = append(vpnParts, fmt.Sprintf("kcp_tunnels=%d", *kcpTunnels))
+		}
+		if tcpMultipath != "" {
+			vpnParts = append(vpnParts, fmt.Sprintf("tcp_multipath=%s", tcpMultipath))
 		}
 		vpnParts = append(vpnParts, fmt.Sprintf("capture=%s", strings.ToLower(strings.TrimSpace(*captureFlag))))
 		if len(gameNames) > 0 {
