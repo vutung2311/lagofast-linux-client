@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -282,7 +284,125 @@ func PublicHopIPs(nodes ...MultiHopNode) []string {
 
 // maxBackupDeltaMs caps how much slower a backup link may be relative to the
 // primary link before we skip it rather than risking failover latency spikes.
-const maxBackupDeltaMs = 8.0
+const maxBackupDeltaMs = 15.0
+
+var tcpHandshakeProbeFn = probeEntryTCPHandshake
+
+func probeEntryTCPHandshake(ip string, port int, timeout time.Duration) (float64, bool) {
+	if ip == "" || port <= 0 {
+		return 0, false
+	}
+	if timeout <= 0 {
+		timeout = 350 * time.Millisecond
+	}
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp4", net.JoinHostPort(ip, strconv.Itoa(port)), timeout)
+	if err != nil {
+		return 0, false
+	}
+	rtt := durationMs(time.Since(start))
+	_ = conn.Close()
+	return rtt, true
+}
+
+func entryTCPPort(n MultiHopNode) int {
+	for i := range n.Path {
+		if n.Path[i].IP == n.PublicIP && len(n.Path[i].TCPPort) > 0 {
+			return n.Path[i].TCPPort[0]
+		}
+	}
+	return 0
+}
+
+// verifyPathsTCP probes entry TCP handshake RTT for the top candidate paths
+// and penalizes relays whose TCP path is congested relative to their ICMP/UDP
+// entry delay or unreachable over TCP.
+func verifyPathsTCP(main, replicas []MultiHopNode, delays []HopDelay) ([]MultiHopNode, []MultiHopNode) {
+	const (
+		maxMainInspect    = 5
+		maxReplicaInspect = 3
+		maxUniqueProbe    = 6
+		tcpProbeTimeout   = 350 * time.Millisecond
+		tcpFailPenaltyMs  = 100.0
+	)
+	entryDelay := make(map[string]float64, len(delays))
+	for _, d := range delays {
+		entryDelay[d.IP] = d.Delay
+	}
+
+	type target struct {
+		ip   string
+		port int
+	}
+	seen := make(map[string]bool, maxUniqueProbe)
+	targets := make([]target, 0, maxUniqueProbe)
+	addFrom := func(nodes []MultiHopNode, limit int) {
+		for i := 0; i < len(nodes) && i < limit && len(targets) < maxUniqueProbe; i++ {
+			ip := nodes[i].PublicIP
+			if ip == "" || seen[ip] {
+				continue
+			}
+			port := entryTCPPort(nodes[i])
+			if port <= 0 {
+				continue
+			}
+			seen[ip] = true
+			targets = append(targets, target{ip: ip, port: port})
+		}
+	}
+	addFrom(main, maxMainInspect)
+	addFrom(replicas, maxReplicaInspect)
+	if len(targets) == 0 {
+		return main, replicas
+	}
+
+	type tcpResult struct {
+		ip  string
+		ms  float64
+		ok  bool
+	}
+	resCh := make(chan tcpResult, len(targets))
+	var wg sync.WaitGroup
+	for _, tgt := range targets {
+		wg.Add(1)
+		go func(t target) {
+			defer wg.Done()
+			ms, ok := tcpHandshakeProbeFn(t.ip, t.port, tcpProbeTimeout)
+			resCh <- tcpResult{ip: t.ip, ms: ms, ok: ok}
+		}(tgt)
+	}
+	wg.Wait()
+	close(resCh)
+
+	results := make(map[string]tcpResult, len(targets))
+	for r := range resCh {
+		results[r.ip] = r
+	}
+
+	adjust := func(nodes []MultiHopNode) []MultiHopNode {
+		if len(nodes) == 0 {
+			return nodes
+		}
+		out := append([]MultiHopNode(nil), nodes...)
+		for i := range out {
+			r, probed := results[out[i].PublicIP]
+			if !probed {
+				continue
+			}
+			if !r.ok {
+				out[i].Delay = roundTenth(out[i].Delay + tcpFailPenaltyMs)
+			} else if base, hasBase := entryDelay[out[i].PublicIP]; hasBase && r.ms > base {
+				out[i].Delay = roundTenth(out[i].Delay + (r.ms - base))
+			}
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			return effectivePathDelay(out[i]) < effectivePathDelay(out[j])
+		})
+		return out
+	}
+
+	return adjust(main), adjust(replicas)
+}
 
 // PickLinks chooses the main path and, when available, the lowest-latency
 // distinct-entry backup path across replicas and main[1:] within maxBackupDeltaMs.
@@ -344,6 +464,7 @@ func (c *Client) PlanMultiHopLinks(gameID, zoneID, maxLinks int) (*MultiHopPlan,
 	if err != nil {
 		return nil, err
 	}
+	main, replicas = verifyPathsTCP(main, replicas, delays)
 	chosen := PickLinks(main, replicas)
 	if maxLinks > 0 && len(chosen) > maxLinks {
 		chosen = chosen[:maxLinks]

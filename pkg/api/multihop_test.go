@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // First three AES blocks of a real multi_hop_all_node payload.
@@ -115,10 +116,49 @@ func TestPickLinksTieBreaksToReplica(t *testing.T) {
 
 func TestPickLinksDropsSlowBackup(t *testing.T) {
 	primary := MultiHopNode{PublicIP: "1.1.1.1", Delay: 30}
-	tooSlow := MultiHopNode{PublicIP: "3.3.3.3", Delay: 42} // +12ms > 8ms cap
-	got := PickLinks([]MultiHopNode{primary}, []MultiHopNode{tooSlow})
+	withinCap := MultiHopNode{PublicIP: "2.2.2.2", Delay: 42} // +12ms <= 15ms cap
+	got := PickLinks([]MultiHopNode{primary}, []MultiHopNode{withinCap})
+	if len(got) != 2 || got[1].PublicIP != "2.2.2.2" {
+		t.Fatalf("expected backup within 15ms cap (+12ms) to be kept, got %+v", got)
+	}
+	tooSlow := MultiHopNode{PublicIP: "3.3.3.3", Delay: 50} // +20ms > 15ms cap
+	got = PickLinks([]MultiHopNode{primary}, []MultiHopNode{tooSlow})
 	if len(got) != 1 || got[0].PublicIP != "1.1.1.1" {
-		t.Fatalf("expected slow backup (+12ms) to be omitted, got %+v", got)
+		t.Fatalf("expected slow backup (+20ms) to be omitted, got %+v", got)
+	}
+}
+
+func TestVerifyPathsTCPDemotesCongestedAndUnreachable(t *testing.T) {
+	orig := tcpHandshakeProbeFn
+	defer func() { tcpHandshakeProbeFn = orig }()
+
+	tcpHandshakeProbeFn = func(ip string, port int, timeout time.Duration) (float64, bool) {
+		switch ip {
+		case "1.1.1.1":
+			return 49.0, true // congested (+20ms over 29ms ICMP)
+		case "2.2.2.2":
+			return 30.2, true // clean (+0.2ms over 30ms ICMP)
+		case "3.3.3.3":
+			return 0, false // TCP unreachable
+		default:
+			return 0, false
+		}
+	}
+
+	main := []MultiHopNode{
+		{ID: 3, PublicIP: "3.3.3.3", Delay: 32.0, Path: []HopPathEntry{{IP: "3.3.3.3", TCPPort: []int{2000}}}},
+		{ID: 1, PublicIP: "1.1.1.1", Delay: 33.4, Path: []HopPathEntry{{IP: "1.1.1.1", TCPPort: []int{2000}}}},
+		{ID: 2, PublicIP: "2.2.2.2", Delay: 34.0, Path: []HopPathEntry{{IP: "2.2.2.2", TCPPort: []int{2000}}}},
+	}
+	delays := []HopDelay{
+		{IP: "1.1.1.1", Delay: 29.0},
+		{IP: "2.2.2.2", Delay: 30.0},
+		{IP: "3.3.3.3", Delay: 28.0},
+	}
+
+	gotMain, _ := verifyPathsTCP(main, nil, delays)
+	if len(gotMain) != 3 || gotMain[0].PublicIP != "2.2.2.2" || gotMain[1].PublicIP != "1.1.1.1" || gotMain[2].PublicIP != "3.3.3.3" {
+		t.Fatalf("expected order [2.2.2.2, 1.1.1.1, 3.3.3.3], got %+v", gotMain)
 	}
 }
 
