@@ -169,6 +169,19 @@ func TestDecodeAreaNodesPrefersFewerHopsWhenClose(t *testing.T) {
 	}
 }
 
+func TestDecodeAreaNodesPenalizes4HopOver2Hop(t *testing.T) {
+	areas := `[{"area":"sg","nodes":[` +
+		`{"id":4,"publicip":"4.4.4.4","delay":28.0,"path":[{"ip":"4.4.4.4","tcp_port":[1]},{"ip":"10.0.0.1","tcp_port":[1]},{"ip":"10.0.0.2","tcp_port":[1]},{"ip":"10.0.0.3","tcp_port":[1]}]},` +
+		`{"id":2,"publicip":"2.2.2.2","delay":32.0,"path":[{"ip":"2.2.2.2","tcp_port":[1]},{"ip":"10.0.0.9","tcp_port":[1]}]}]}]`
+	nodes, err := decodeAreaNodes(EncryptSDK([]byte(areas)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || nodes[0].ID != 2 {
+		t.Fatalf("expected 2-hop 32.0ms (35.0 eff) to beat 4-hop 28.0ms (37.0 eff), got order: %+v", nodes)
+	}
+}
+
 func TestScoreHopSamplesPenalizesJitterAndLoss(t *testing.T) {
 	stable, ok := scoreHopSamples([]float64{10, 10.2, 9.8, 10, 10.1, 9.9}, 6)
 	if !ok {

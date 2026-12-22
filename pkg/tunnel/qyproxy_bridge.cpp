@@ -102,6 +102,8 @@ static_assert(offsetof(qy_event, s2) == 0x28, "qy_event.s2");
 static_assert(offsetof(qy_event, s3) == 0x48, "qy_event.s3");
 
 static std::atomic<qyproxy_event_cb_t> g_event_cb{nullptr};
+typedef void (*mark_relay_tcp_fd_t)(int);
+static std::atomic<mark_relay_tcp_fd_t> g_fn_mark_relay_tcp_fd{nullptr};
 
 void qyproxy_set_event_callback(qyproxy_event_cb_t cb) {
     g_event_cb.store(cb, std::memory_order_release);
@@ -179,6 +181,9 @@ void qyproxy_protect_fd(int fd, int is_ipv6) {
     if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
         setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
         setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 4);
+        if (auto fn = g_fn_mark_relay_tcp_fd.load(std::memory_order_acquire)) {
+            fn(fd);
+        }
 #ifdef TCP_NOTSENT_LOWAT
         int lowat = kLowLatencyNotSentLowat;
         setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &lowat, sizeof(lowat));
@@ -337,6 +342,7 @@ int qyproxy_init(const char* lib_dir) {
         g_last_error = std::string("dlopen liblog failed: ") + dlerror();
         return -4;
     }
+    g_fn_mark_relay_tcp_fd.store((mark_relay_tcp_fd_t)dlsym(g_h_log, "lagofast_mark_relay_tcp_fd"), std::memory_order_release);
 
     // libproxy.so statically bundles the NDK's libc++/libc++abi (__cxa_throw,
     // __gxx_personality_v0, operator new...). This binary links libstdc++, whose

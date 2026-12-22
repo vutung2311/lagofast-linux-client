@@ -99,3 +99,71 @@ func TestMeasureHopDelaysWithGraceCancelsStragglers(t *testing.T) {
 		t.Fatalf("unexpected sorted delays: %+v", got)
 	}
 }
+
+func TestMeasureHopDelaysFallsBackToUDP(t *testing.T) {
+	origICMP := icmpProbeFn
+	origUDP := udpHopProbeFn
+	defer func() {
+		icmpProbeFn = origICMP
+		udpHopProbeFn = origUDP
+	}()
+
+	icmpProbeFn = func(ctx context.Context, ip string, count, maxMisses int, interval, timeout time.Duration) []float64 {
+		if ip == "1.1.1.1" {
+			return []float64{25.0, 25.2, 25.1, 25.0, 24.9, 25.0}
+		}
+		return nil // 2.2.2.2 drops ICMP
+	}
+
+	var udpCalled atomic.Int32
+	udpHopProbeFn = func(ctx context.Context, ip string, ports []int, count, maxMisses int, interval, timeout time.Duration) []float64 {
+		if ip == "2.2.2.2" && len(ports) > 0 && ports[0] == 9993 {
+			udpCalled.Add(1)
+			return []float64{18.0, 18.1, 17.9, 18.0, 18.2, 18.0}
+		}
+		return nil
+	}
+
+	cands := []HopCandidate{
+		{IP: "1.1.1.1"},
+		{IP: "2.2.2.2", UdpingPort: []int{9993}},
+	}
+
+	gotGrace := MeasureHopDelaysWithGrace(context.Background(), cands, 2, 200*time.Millisecond, 4, 2, 50*time.Millisecond)
+	if len(gotGrace) != 2 || gotGrace[0].IP != "2.2.2.2" || gotGrace[1].IP != "1.1.1.1" {
+		t.Fatalf("MeasureHopDelaysWithGrace unexpected result: %+v", gotGrace)
+	}
+
+	gotStable := MeasureHopDelaysStable(cands, 2, 200*time.Millisecond, 4)
+	if len(gotStable) != 2 || gotStable[0].IP != "2.2.2.2" || gotStable[1].IP != "1.1.1.1" {
+		t.Fatalf("MeasureHopDelaysStable unexpected result: %+v", gotStable)
+	}
+	if udpCalled.Load() < 2 {
+		t.Fatalf("expected UDP fallback in both stages, got %d calls", udpCalled.Load())
+	}
+}
+
+func TestProbeHopUDPManyCtxEcho(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	go func() {
+		var buf [64]byte
+		for {
+			n, addr, err := pc.ReadFrom(buf[:])
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], addr)
+		}
+	}()
+
+	udpAddr := pc.LocalAddr().(*net.UDPAddr)
+	samples := probeHopUDPManyCtx(context.Background(), udpAddr.IP.String(), []int{0, udpAddr.Port}, 3, 2, 2*time.Millisecond, 200*time.Millisecond)
+	if len(samples) != 3 {
+		t.Fatalf("got %d samples, want 3", len(samples))
+	}
+}

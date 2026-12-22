@@ -25,6 +25,9 @@
 typedef int (*connect_fn)(int, const struct sockaddr *, socklen_t);
 typedef ssize_t (*sendto_fn)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
 typedef ssize_t (*sendmsg_fn)(int, const struct msghdr *, int);
+typedef ssize_t (*recv_fn)(int, void *, size_t, int);
+typedef ssize_t (*recvfrom_fn)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
+typedef ssize_t (*recvmsg_fn)(int, struct msghdr *, int);
 typedef int (*setsockopt_fn)(int, int, int, const void *, socklen_t);
 typedef int (*socket_fn)(int, int, int);
 typedef int (*close_fn)(int);
@@ -34,6 +37,9 @@ typedef int (*dup3_fn)(int, int, int);
 static connect_fn real_connect;
 static sendto_fn real_sendto;
 static sendmsg_fn real_sendmsg;
+static recv_fn real_recv;
+static recvfrom_fn real_recvfrom;
+static recvmsg_fn real_recvmsg;
 static setsockopt_fn real_setsockopt;
 static socket_fn real_socket;
 static close_fn real_close;
@@ -86,6 +92,8 @@ static void load_game_subnets(void) {
 
 #define FD_CACHE_SIZE 65536
 #define FD_UDP_CONFIGURED 0x1
+#define FD_TCP_QUICKACK   0x2
+#define FD_QUICKACK_SKIP  0x4
 static unsigned char g_fd_state[FD_CACHE_SIZE];
 
 #define RESOLVE(var, type, name) \
@@ -95,6 +103,9 @@ static void resolve_all(void) {
     RESOLVE(real_connect, connect_fn, "connect");
     RESOLVE(real_sendto, sendto_fn, "sendto");
     RESOLVE(real_sendmsg, sendmsg_fn, "sendmsg");
+    RESOLVE(real_recv, recv_fn, "recv");
+    RESOLVE(real_recvfrom, recvfrom_fn, "recvfrom");
+    RESOLVE(real_recvmsg, recvmsg_fn, "recvmsg");
     RESOLVE(real_setsockopt, setsockopt_fn, "setsockopt");
     RESOLVE(real_socket, socket_fn, "socket");
     RESOLVE(real_close, close_fn, "close");
@@ -113,7 +124,7 @@ static void lagofast_bind_init(void) {
     load_game_subnets();
 }
 
-static inline int fd_state_get(int fd) {
+static inline unsigned char fd_state_get(int fd) {
     if (fd < 0 || fd >= FD_CACHE_SIZE) return 0;
     return __atomic_load_n(&g_fd_state[fd], __ATOMIC_RELAXED);
 }
@@ -254,6 +265,7 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
              * with ENOPROTOOPT and we expand the UDP socket buffers instead. */
             if (real_setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
                 configure_tcp_low_latency(sockfd, 0);
+                fd_state_set(sockfd, FD_TCP_QUICKACK);
             } else if (port != 53) {
                 configure_udp_buffers(sockfd, 0);
             }
@@ -285,7 +297,43 @@ static inline void maybe_configure_udp(int sockfd, const struct sockaddr *dest, 
     }
     configure_udp_buffers(sockfd, 0);
 
-    fd_state_set(sockfd, FD_UDP_CONFIGURED);
+    fd_state_set(sockfd, FD_UDP_CONFIGURED | FD_QUICKACK_SKIP);
+}
+
+/* Re-arm Linux TCP_QUICKACK after reads on non-local IPv4 TCP sockets.
+ * Linux clears TCP_QUICKACK back to the 40 ms delayed-ACK timer mid-stream,
+ * which stalls delivery against lwIP's small advertised window on lagofast0. */
+static inline void maybe_rearm_tcp_quickack(int sockfd) {
+    unsigned char st = fd_state_get(sockfd);
+    if (st & FD_QUICKACK_SKIP) return;
+
+    int saved_errno = errno;
+    if (st & FD_TCP_QUICKACK) {
+        int one = 1;
+        real_setsockopt(sockfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+        errno = saved_errno;
+        return;
+    }
+
+    struct sockaddr_storage peer;
+    socklen_t peerlen = sizeof(peer);
+    if (getpeername(sockfd, (struct sockaddr *)&peer, &peerlen) == 0 &&
+        peer.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&peer;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        if (!is_loopback(ip) && !is_local_lan(ip)) {
+            int one = 1;
+            if (real_setsockopt(sockfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one)) == 0) {
+                real_setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                fd_state_set(sockfd, (unsigned char)(st | FD_TCP_QUICKACK));
+                errno = saved_errno;
+                return;
+            }
+        }
+    }
+
+    fd_state_set(sockfd, (unsigned char)(st | FD_QUICKACK_SKIP));
+    errno = saved_errno;
 }
 
 ssize_t sendto(int sockfd, const void *buf, size_t len, int flags,
@@ -301,4 +349,32 @@ ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags) {
         maybe_configure_udp(sockfd, (const struct sockaddr *)msg->msg_name, msg->msg_namelen);
     }
     return real_sendmsg(sockfd, msg, flags);
+}
+
+ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
+    if (!real_recv) resolve_all();
+    ssize_t ret = real_recv(sockfd, buf, len, flags);
+    if (ret > 0 && !(flags & MSG_PEEK)) {
+        maybe_rearm_tcp_quickack(sockfd);
+    }
+    return ret;
+}
+
+ssize_t recvfrom(int sockfd, void *buf, size_t len, int flags,
+                 struct sockaddr *src_addr, socklen_t *addrlen) {
+    if (!real_recvfrom) resolve_all();
+    ssize_t ret = real_recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
+    if (ret > 0 && !(flags & MSG_PEEK)) {
+        maybe_rearm_tcp_quickack(sockfd);
+    }
+    return ret;
+}
+
+ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
+    if (!real_recvmsg) resolve_all();
+    ssize_t ret = real_recvmsg(sockfd, msg, flags);
+    if (ret > 0 && !(flags & MSG_PEEK)) {
+        maybe_rearm_tcp_quickack(sockfd);
+    }
+    return ret;
 }

@@ -178,7 +178,7 @@ func (c *Client) GetShortestPaths(gameID, zoneID int, delays []HopDelay) (main, 
 
 // hopPenaltyMs penalizes longer overlay chains so a 4-hop path only beats a
 // 1-hop path when it is meaningfully faster, rather than on sub-ms noise.
-const hopPenaltyMs = 1.5
+const hopPenaltyMs = 3.0
 
 func effectivePathDelay(n MultiHopNode) float64 {
 	extraHops := len(n.Path) - 1

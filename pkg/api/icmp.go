@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,6 +21,7 @@ const (
 var icmpSeq uint32
 
 var icmpProbeFn = pingICMPManyCtx
+var udpHopProbeFn = probeHopUDPManyCtx
 
 func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
@@ -158,6 +160,95 @@ func pingICMPManyCtx(ctx context.Context, ip string, count, maxMisses int, inter
 	return samples
 }
 
+// probeHopUDPManyCtx probes a relay's udping_port using LagoFast's 8-byte UDP
+// echo packet, allowing ICMP-silent candidates to participate in multi-hop
+// route selection.
+func probeHopUDPManyCtx(ctx context.Context, ip string, ports []int, count, maxMisses int, interval, timeout time.Duration) []float64 {
+	port := 0
+	for _, p := range ports {
+		if p > 0 {
+			port = p
+			break
+		}
+	}
+	if port == 0 || count < 1 || ctx.Err() != nil {
+		return nil
+	}
+	dialTimeout := timeout
+	if dialTimeout <= 0 {
+		dialTimeout = 500 * time.Millisecond
+	}
+	conn, err := net.DialTimeout("udp4", net.JoinHostPort(ip, strconv.Itoa(port)), dialTimeout)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+
+	probe := []byte{0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}
+	var buf [64]byte
+	samples := make([]float64, 0, count)
+	misses := 0
+
+	for i := 0; i < count; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		if i > 0 && !sleepWithContext(ctx, interval) {
+			break
+		}
+		if misses > 0 {
+			_ = conn.SetReadDeadline(time.Now())
+			for {
+				if _, rerr := conn.Read(buf[:]); rerr != nil {
+					break
+				}
+			}
+		}
+		deadline := time.Now().Add(timeout)
+		start := time.Now()
+		_ = conn.SetWriteDeadline(deadline)
+		if _, err := conn.Write(probe); err != nil {
+			misses++
+			if maxMisses > 0 && misses >= maxMisses {
+				break
+			}
+			continue
+		}
+		gotReply := false
+		for time.Now().Before(deadline) {
+			if ctx.Err() != nil {
+				return samples
+			}
+			pollEnd := time.Now().Add(100 * time.Millisecond)
+			if pollEnd.After(deadline) {
+				pollEnd = deadline
+			}
+			_ = conn.SetReadDeadline(pollEnd)
+			n, err := conn.Read(buf[:])
+			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
+				break
+			}
+			if n >= 8 {
+				if rtt := time.Since(start); rtt > 0 {
+					samples = append(samples, durationMs(rtt))
+				}
+				gotReply = true
+				break
+			}
+		}
+		if !gotReply {
+			misses++
+			if maxMisses > 0 && misses >= maxMisses {
+				break
+			}
+		}
+	}
+	return samples
+}
+
 // scoreHopSamples computes a jitter- and loss-penalized delay (ms) from RTT
 // samples. Returns ok=false if packet loss exceeds 34% (more than 2 of 6 lost).
 func scoreHopSamples(samples []float64, totalProbes int) (float64, bool) {
@@ -217,33 +308,39 @@ func MeasureHopDelaysWithGrace(
 		concurrency = 1
 	}
 
-	seen := make(map[string]bool, len(cands))
-	ips := make([]string, 0, len(cands))
+	seen := make(map[string]int, len(cands))
+	unique := make([]HopCandidate, 0, len(cands))
 	for _, c := range cands {
-		if c.IP == "" || seen[c.IP] {
+		if c.IP == "" {
 			continue
 		}
-		seen[c.IP] = true
-		ips = append(ips, c.IP)
+		if idx, ok := seen[c.IP]; ok {
+			if len(unique[idx].UdpingPort) == 0 && len(c.UdpingPort) > 0 {
+				unique[idx].UdpingPort = c.UdpingPort
+			}
+			continue
+		}
+		seen[c.IP] = len(unique)
+		unique = append(unique, c)
 	}
-	if len(ips) == 0 {
+	if len(unique) == 0 {
 		return nil
 	}
 
 	triggerTarget := targetCount
-	if triggerTarget > len(ips) {
+	if triggerTarget > len(unique) {
 		triggerTarget = 1
 	}
 
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	resultsCh := make(chan hopProbeOutcome, len(ips))
+	resultsCh := make(chan hopProbeOutcome, len(unique))
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
-	for _, ip := range ips {
+	for _, c := range unique {
 		wg.Add(1)
-		go func(targetIP string) {
+		go func(cand HopCandidate) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -252,24 +349,27 @@ func MeasureHopDelaysWithGrace(
 				resultsCh <- hopProbeOutcome{}
 				return
 			}
-			samples := icmpProbeFn(probeCtx, targetIP, count, 0, 0, timeout)
+			samples := icmpProbeFn(probeCtx, cand.IP, count, 0, 0, timeout)
+			if len(samples) == 0 && len(cand.UdpingPort) > 0 && probeCtx.Err() == nil {
+				samples = udpHopProbeFn(probeCtx, cand.IP, cand.UdpingPort, count, 0, 0, timeout)
+			}
 			if len(samples) == 0 {
 				resultsCh <- hopProbeOutcome{}
 				return
 			}
 			sort.Float64s(samples)
 			resultsCh <- hopProbeOutcome{
-				delay: HopDelay{IP: targetIP, Delay: roundTenth(samples[len(samples)/2])},
+				delay: HopDelay{IP: cand.IP, Delay: roundTenth(samples[len(samples)/2])},
 				ok:    true,
 			}
-		}(ip)
+		}(c)
 	}
 
 	var out []HopDelay
 	var graceTimer *time.Timer
 	var graceCh <-chan time.Time
 
-	for remaining := len(ips); remaining > 0; {
+	for remaining := len(unique); remaining > 0; {
 		select {
 		case res := <-resultsCh:
 			remaining--
@@ -324,6 +424,13 @@ func MeasureHopDelaysStable(cands []HopCandidate, topN int, timeout time.Duratio
 	}
 	shortlist := stage1[:topN]
 
+	udpingPorts := make(map[string][]int, len(cands))
+	for _, c := range cands {
+		if c.IP != "" && len(c.UdpingPort) > 0 && len(udpingPorts[c.IP]) == 0 {
+			udpingPorts[c.IP] = c.UdpingPort
+		}
+	}
+
 	const (
 		stage2Probes   = 6
 		stage2Interval = 50 * time.Millisecond
@@ -344,6 +451,9 @@ func MeasureHopDelaysStable(cands []HopCandidate, topN int, timeout time.Duratio
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			samples := icmpProbeFn(context.Background(), ip, stage2Probes, stage2MaxMisses, stage2Interval, timeout)
+			if len(samples) == 0 && len(udpingPorts[ip]) > 0 {
+				samples = udpHopProbeFn(context.Background(), ip, udpingPorts[ip], stage2Probes, stage2MaxMisses, stage2Interval, timeout)
+			}
 			if score, ok := scoreHopSamples(samples, stage2Probes); ok {
 				mu.Lock()
 				out = append(out, HopDelay{IP: ip, Delay: score})

@@ -43,6 +43,7 @@ pkexec bash -c "
   install -m 755 '$ROOT_DIR/bin/lagofast' /usr/local/bin/lagofast
   if [ -f '$ROOT_DIR/bin/liblagofast_bind.so' ]; then
     install -m 755 '$ROOT_DIR/bin/liblagofast_bind.so' /usr/local/lib/liblagofast_bind.so
+    install -m 755 '$ROOT_DIR/bin/liblagofast_bind.so' /usr/lib/liblagofast_bind.so
   fi
   mkdir -p /usr/local/lib/lagofast
   if [ -f '$ROOT_DIR/bin/liblog.so' ]; then
@@ -90,7 +91,7 @@ pkexec bash -c "
 echo "=== Automatically Adding NetworkManager VPN Connection ==="
 if nmcli connection show "LagoFast-WWM" >/dev/null 2>&1; then
   echo "Updating existing connection 'LagoFast-WWM'..."
-  nmcli connection modify "LagoFast-WWM" vpn.data "game_id=54758" ipv4.never-default yes ipv4.routes "" connection.autoconnect no
+  nmcli connection modify "LagoFast-WWM" +vpn.data "game_id=54758" ipv4.never-default yes ipv4.routes "" connection.autoconnect no
 else
   echo "Adding connection 'LagoFast-WWM' (Where Winds Meet)..."
   nmcli connection add type vpn vpn-type lagofast con-name "LagoFast-WWM" vpn.data "game_id=54758" ipv4.never-default yes connection.autoconnect no

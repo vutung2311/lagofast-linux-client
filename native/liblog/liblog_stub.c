@@ -7,6 +7,10 @@
 #include <errno.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
 #include <stdbool.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -108,6 +112,33 @@ static int (*real_fputc)(int, FILE *) = NULL;
 static size_t (*real_fread)(void *, size_t, size_t, FILE *) = NULL;
 static int (*real_fclose)(FILE *) = NULL;
 static int (*real_vfprintf)(FILE *, const char *, va_list) = NULL;
+static ssize_t (*real_recv)(int, void *, size_t, int) = NULL;
+static ssize_t (*real_recvmsg)(int, struct msghdr *, int) = NULL;
+static int (*real_close)(int) = NULL;
+
+#define RELAY_TCP_FD_MAX 65536
+static unsigned char g_relay_tcp_fds[RELAY_TCP_FD_MAX];
+
+void lagofast_mark_relay_tcp_fd(int fd) {
+    if (fd >= 0 && fd < RELAY_TCP_FD_MAX) {
+        __atomic_store_n(&g_relay_tcp_fds[fd], 1, __ATOMIC_RELAXED);
+    }
+}
+
+void lagofast_unmark_relay_tcp_fd(int fd) {
+    if (fd >= 0 && fd < RELAY_TCP_FD_MAX) {
+        __atomic_store_n(&g_relay_tcp_fds[fd], 0, __ATOMIC_RELAXED);
+    }
+}
+
+static inline void maybe_rearm_relay_quickack(int fd) {
+    if (fd >= 0 && fd < RELAY_TCP_FD_MAX && __atomic_load_n(&g_relay_tcp_fds[fd], __ATOMIC_RELAXED)) {
+        int saved_errno = errno;
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+        errno = saved_errno;
+    }
+}
 
 static void *resolve_glibc_sym(const char *name, const char *ver) {
     void *p = dlvsym(RTLD_DEFAULT, name, ver);
@@ -130,6 +161,9 @@ static void do_resolve_libc_syms(void) {
     real_fread = (size_t (*)(void *, size_t, size_t, FILE *))resolve_glibc_sym("fread", "GLIBC_2.2.5");
     real_fclose = (int (*)(FILE *))resolve_glibc_sym("fclose", "GLIBC_2.2.5");
     real_vfprintf = (int (*)(FILE *, const char *, va_list))resolve_glibc_sym("vfprintf", "GLIBC_2.2.5");
+    real_recv = (ssize_t (*)(int, void *, size_t, int))dlsym(RTLD_NEXT, "recv");
+    real_recvmsg = (ssize_t (*)(int, struct msghdr *, int))dlsym(RTLD_NEXT, "recvmsg");
+    real_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
 
     __atomic_store_n(&g_syms_ready, 1, __ATOMIC_RELEASE);
 }
@@ -330,6 +364,32 @@ int vfprintf(FILE *stream, const char *fmt, va_list ap) {
     resolve_libc_syms();
     if (!real_vfprintf) return 0;
     return real_vfprintf(translate_file(stream), fmt, ap);
+}
+
+int close(int fd) {
+    if (!real_close) real_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    lagofast_unmark_relay_tcp_fd(fd);
+    return real_close ? real_close(fd) : -1;
+}
+
+ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
+    if (!real_recv) real_recv = (ssize_t (*)(int, void *, size_t, int))dlsym(RTLD_NEXT, "recv");
+    if (!real_recv) return -1;
+    ssize_t ret = real_recv(sockfd, buf, len, flags);
+    if (ret > 0 && !(flags & MSG_PEEK)) {
+        maybe_rearm_relay_quickack(sockfd);
+    }
+    return ret;
+}
+
+ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags) {
+    if (!real_recvmsg) real_recvmsg = (ssize_t (*)(int, struct msghdr *, int))dlsym(RTLD_NEXT, "recvmsg");
+    if (!real_recvmsg) return -1;
+    ssize_t ret = real_recvmsg(sockfd, msg, flags);
+    if (ret > 0 && !(flags & MSG_PEEK)) {
+        maybe_rearm_relay_quickack(sockfd);
+    }
+    return ret;
 }
 
 __attribute__((constructor))
