@@ -34,6 +34,7 @@ type LiveStatus struct {
 	CaptureGroup    string    `json:"capture_group,omitempty"`
 	GatewayIP       string    `json:"gateway_ip,omitempty"`
 	GatewayIface    string    `json:"gateway_iface,omitempty"`
+	EngineMode      string    `json:"engine_mode,omitempty"`
 	EngineState     string    `json:"engine_state,omitempty"`
 	LocalDelayMs    int       `json:"local_delay_ms"`
 	TunnelDelayMs   int       `json:"tunnel_delay_ms"`

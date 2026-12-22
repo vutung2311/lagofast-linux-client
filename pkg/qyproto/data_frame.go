@@ -103,7 +103,7 @@ func DialDataTCP(ctx context.Context, addr string, opt *DataOption) (net.Conn, *
 	if opt == nil {
 		return nil, nil, errors.New("qyproto: nil DataOption")
 	}
-	var dialer net.Dialer
+	dialer := newDialer()
 	conn, err := dialer.DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("qyproto: dial data %s: %w", addr, err)
@@ -121,7 +121,7 @@ func DialDataTLS(ctx context.Context, addr string, opt *DataOption) (net.Conn, *
 	if opt == nil {
 		return nil, nil, errors.New("qyproto: nil DataOption")
 	}
-	var dialer net.Dialer
+	dialer := newDialer()
 	rawConn, err := dialer.DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("qyproto: dial data TLS %s: %w", addr, err)

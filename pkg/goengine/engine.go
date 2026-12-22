@@ -1,0 +1,552 @@
+package goengine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lagofast/lagofast-vpn/pkg/qyproto"
+)
+
+// LinkTarget identifies one relay entry address and its ordered hop chain.
+type LinkTarget struct {
+	EntryAddr string
+	Hops      []qyproto.NodeInfo
+}
+
+// Config configures the pure-Go transparent-proxy engine.
+type Config struct {
+	Links        []LinkTarget
+	Username     string
+	Password     string
+	AreaID       uint32
+	GameID       string
+	ZoneFlag     string
+	DevSN        string
+	BypassMark   int
+	UseKCPForTCP bool
+	CgroupPath   string
+	CIDRs        []string
+	ExcludeIPs   []string
+	Runner       *Redirector
+	OnStatus     func(state string, rttMs float64, activeLink string)
+	Logf         func(format string, args ...any)
+}
+
+type udpClientEntry struct {
+	sess     *qyproto.UDPSession
+	lastUsed time.Time
+}
+
+// Engine runs a pure-Go QyProxy transparent proxy using Linux nftables
+// redirect (TCP) and TPROXY (UDP) backed by qyproto.MultiLinkPool.
+type Engine struct {
+	cfg        Config
+	pool       *qyproto.MultiLinkPool
+	tcpLn      *net.TCPListener
+	udpConn    *net.UDPConn
+	udpReplies *UDPReplyPool
+	redirector *Redirector
+
+	mu      sync.Mutex
+	udpMap  map[string]*udpClientEntry
+	started bool
+	closed  bool
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	once   sync.Once
+	wg     sync.WaitGroup
+}
+
+// New creates an Engine ready to be started via Start.
+func New(cfg Config) *Engine {
+	if cfg.DevSN == "" {
+		cfg.DevSN = "c7a544b6-7917-488b-b892-06b297b1028b"
+	}
+	if cfg.ZoneFlag == "" {
+		cfg.ZoneFlag = "sg"
+	}
+	return &Engine{
+		cfg:        cfg,
+		udpReplies: NewUDPReplyPool(),
+		udpMap:     make(map[string]*udpClientEntry),
+	}
+}
+
+func (e *Engine) logf(format string, args ...any) {
+	if e.cfg.Logf != nil {
+		e.cfg.Logf(format, args...)
+	}
+}
+
+func (e *Engine) buildConnectReq(hops []qyproto.NodeInfo) *qyproto.Connect {
+	return &qyproto.Connect{
+		Type:     1,
+		Version:  "1",
+		AuthType: 0,
+		UserInfo: &qyproto.UserInfo{
+			Username:        e.cfg.Username,
+			Password:        e.cfg.Password,
+			DevType:         "20",
+			DevSN:           e.cfg.DevSN,
+			ProductLine:     "lagofast-android",
+			ClientVersion:   "2.2.0.0",
+			ShuntIdentifier: e.cfg.ZoneFlag,
+			AreaID:          e.cfg.AreaID,
+			GameID:          e.cfg.GameID,
+			GameIdentifier:  e.cfg.ZoneFlag,
+			TunnelName:      "lagofast0",
+			ClientMode:      "1",
+		},
+		ClientInfo: &qyproto.ClientInfo{
+			Type:   0,
+			NodeID: 0,
+		},
+		ConnectInfo: &qyproto.ConnectInfo{
+			CleanStart:               false,
+			ConnectExpiryInterval:    1800,
+			ServiceAbility:           4,
+			TCPMaxConnections:        256,
+			UDPMaxConnections:        512,
+			ICMPMaxConnections:       64,
+			ConnectionIdleTimeoutTCP: 60,
+			ConnectionIdleTimeoutUDP: 60,
+		},
+		NodeList: &qyproto.NodeList{HopInfo: hops},
+	}
+}
+
+// Start authenticates all configured links, opens TCP redirect + UDP TPROXY
+// listeners, installs nftables rules, and starts background forwarding loops.
+func (e *Engine) Start(ctx context.Context) error {
+	if len(e.cfg.Links) == 0 {
+		return errors.New("goengine: no relay links configured")
+	}
+	e.ctx, e.cancel = context.WithCancel(ctx)
+	qyproto.SetBypassMark(e.cfg.BypassMark)
+
+	type dialResult struct {
+		idx int
+		ls  *qyproto.LinkSession
+		err error
+	}
+	resCh := make(chan dialResult, len(e.cfg.Links))
+	for i, target := range e.cfg.Links {
+		go func(idx int, t LinkTarget) {
+			dctx, cancel := context.WithTimeout(e.ctx, 8*time.Second)
+			defer cancel()
+			cc, ack, err := qyproto.DialControlTLS(dctx, t.EntryAddr, e.buildConnectReq(t.Hops))
+			if err != nil {
+				resCh <- dialResult{idx: idx, err: err}
+				return
+			}
+			resCh <- dialResult{idx: idx, ls: qyproto.NewLinkSession(t.EntryAddr, cc, ack)}
+		}(i, target)
+	}
+
+	results := make([]*qyproto.LinkSession, len(e.cfg.Links))
+	var firstErr error
+	for range e.cfg.Links {
+		r := <-resCh
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			e.logf("[GoEngine] Control dial %s failed: %v\n", e.cfg.Links[r.idx].EntryAddr, r.err)
+			continue
+		}
+		results[r.idx] = r.ls
+	}
+	var sessions []*qyproto.LinkSession
+	for _, ls := range results {
+		if ls != nil {
+			sessions = append(sessions, ls)
+		}
+	}
+	if len(sessions) == 0 {
+		qyproto.SetBypassMark(0)
+		return fmt.Errorf("goengine: all relay control links failed: %w", firstErr)
+	}
+	e.pool = qyproto.NewMultiLinkPool(sessions...)
+
+	tcpLn, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = e.Close()
+		return fmt.Errorf("goengine: listen TCP redirect: %w", err)
+	}
+	e.tcpLn = tcpLn
+
+	udpConn, err := ListenUDPTransparent("127.0.0.1:0")
+	if err != nil {
+		_ = e.Close()
+		return err
+	}
+	e.udpConn = udpConn
+
+	tcpPort := tcpLn.Addr().(*net.TCPAddr).Port
+	udpPort := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	e.redirector = e.cfg.Runner
+	if e.redirector == nil {
+		e.redirector = &Redirector{}
+	}
+	e.redirector.Config = RedirectConfig{
+		TCPPort:    tcpPort,
+		UDPPort:    udpPort,
+		BypassMark: e.cfg.BypassMark,
+		CgroupPath: e.cfg.CgroupPath,
+		CIDRs:      e.cfg.CIDRs,
+		ExcludeIPs: e.cfg.ExcludeIPs,
+	}
+	if err := e.redirector.Apply(e.ctx); err != nil {
+		_ = e.Close()
+		return err
+	}
+
+	e.mu.Lock()
+	e.started = true
+	e.mu.Unlock()
+
+	if active := e.pool.ActiveLink(); active != nil {
+		m := active.Metrics()
+		e.logf("[GoEngine] Active link %s (connect_id=%s, tcp=:%d, udp=:%d)\n",
+			m.EntryAddr, m.ConnectID, tcpPort, udpPort)
+		if e.cfg.OnStatus != nil {
+			e.cfg.OnStatus("CONNECTED", float64(m.RTT.Microseconds())/1000.0, m.EntryAddr)
+		}
+	}
+
+	e.wg.Add(3)
+	go e.acceptTCPLoop()
+	go e.udpLoop()
+	go e.statusLoop()
+	return nil
+}
+
+func (e *Engine) acceptTCPLoop() {
+	defer e.wg.Done()
+	for {
+		conn, err := e.tcpLn.AcceptTCP()
+		if err != nil {
+			select {
+			case <-e.ctx.Done():
+				return
+			default:
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
+				return
+			}
+		}
+		_ = conn.SetNoDelay(true)
+		SetTCPQuickAck(conn)
+
+		dstIP, dstPort, oerr := OriginalDstTCP(conn)
+		if oerr != nil {
+			e.logf("[GoEngine] SO_ORIGINAL_DST failed: %v\n", oerr)
+			_ = conn.Close()
+			continue
+		}
+		e.wg.Add(1)
+		go func(c *net.TCPConn, ip net.IP, port uint16) {
+			defer e.wg.Done()
+			_ = e.ServeTCPConn(e.ctx, c, ip, port)
+		}(conn, dstIP, dstPort)
+	}
+}
+
+// dialRelayTCP dials a TCP relay flow. When UseKCPForTCP is true, it races
+// KCP-over-UDP and plain TCP/TLS concurrently; whichever finishes its DataAck
+// handshake first wins and the loser is cancelled and closed cleanly.
+func (e *Engine) dialRelayTCP(ctx context.Context, opt *qyproto.DataOption) (net.Conn, error) {
+	if !e.cfg.UseKCPForTCP {
+		conn, _, _, err := e.pool.DialDataTCP(ctx, opt)
+		return conn, err
+	}
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type raceResult struct {
+		conn net.Conn
+		err  error
+	}
+	resCh := make(chan raceResult, 2)
+
+	go func() {
+		conn, _, _, err := e.pool.DialDataTCP(raceCtx, opt)
+		resCh <- raceResult{conn: conn, err: err}
+	}()
+	go func() {
+		conn, _, _, err := e.pool.DialDataKCP(raceCtx, opt)
+		resCh <- raceResult{conn: conn, err: err}
+	}()
+
+	var lastErr error
+	for i := 0; i < 2; i++ {
+		r := <-resCh
+		if r.err == nil && r.conn != nil {
+			cancel()
+			// Drain and close the losing leg asynchronously so it never leaks an fd.
+			if i == 0 {
+				go func() {
+					other := <-resCh
+					if other.conn != nil {
+						_ = other.conn.Close()
+					}
+				}()
+			}
+			return r.conn, nil
+		}
+		lastErr = r.err
+	}
+	return nil, lastErr
+}
+
+// copyWithQuickAck streams src -> dst while re-arming TCP_QUICKACK after every
+// read on Linux TCP sockets to prevent 40 ms delayed ACKs on either leg.
+func copyWithQuickAck(dst, src net.Conn) error {
+	tc, isTCP := src.(*net.TCPConn)
+	buf := make([]byte, 32*1024)
+	for {
+		nr, rerr := src.Read(buf)
+		if isTCP {
+			SetTCPQuickAck(tc)
+		}
+		if nr > 0 {
+			nw, werr := dst.Write(buf[:nr])
+			if werr != nil {
+				return werr
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			return rerr
+		}
+	}
+}
+
+// ServeTCPConn tunnels an accepted TCP connection to origDstIP:origDstPort
+// through the engine's MultiLinkPool (racing KCP and TCP when UseKCPForTCP is true).
+func (e *Engine) ServeTCPConn(ctx context.Context, clientConn net.Conn, origDstIP net.IP, origDstPort uint16) error {
+	defer clientConn.Close()
+	if e.pool == nil {
+		return errors.New("goengine: pool not initialized")
+	}
+
+	srcHost, srcPortStr, _ := net.SplitHostPort(clientConn.RemoteAddr().String())
+	srcPort, _ := strconv.Atoi(srcPortStr)
+
+	opt := &qyproto.DataOption{
+		SrcIP:   srcHost,
+		SrcPort: uint32(srcPort),
+		DstIP:   origDstIP.String(),
+		DstPort: uint32(origDstPort),
+		Area:    e.cfg.ZoneFlag,
+	}
+
+	dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	relayConn, err := e.dialRelayTCP(dctx, opt)
+	if err != nil {
+		return err
+	}
+	defer relayConn.Close()
+
+	if tc, ok := relayConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		SetTCPQuickAck(tc)
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- copyWithQuickAck(relayConn, clientConn)
+	}()
+	go func() {
+		errCh <- copyWithQuickAck(clientConn, relayConn)
+	}()
+	return <-errCh
+}
+
+func (e *Engine) udpLoop() {
+	defer e.wg.Done()
+	buf := make([]byte, 2048)
+	oob := make([]byte, 256)
+	for {
+		n, oobn, _, raddr, err := e.udpConn.ReadMsgUDP(buf, oob)
+		if err != nil {
+			select {
+			case <-e.ctx.Done():
+				return
+			default:
+				continue
+			}
+		}
+		dstIP, dstPort, oerr := ParseOrigDstCmsg(oob[:oobn])
+		if oerr != nil {
+			continue
+		}
+		sess, err := e.getOrCreateUDPSession(raddr)
+		if err != nil {
+			continue
+		}
+		_ = sess.Send(dstIP, dstPort, buf[:n])
+	}
+}
+
+func (e *Engine) getOrCreateUDPSession(clientAddr *net.UDPAddr) (*qyproto.UDPSession, error) {
+	key := clientAddr.String()
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if entry, ok := e.udpMap[key]; ok {
+		entry.lastUsed = time.Now()
+		e.mu.Unlock()
+		return entry.sess, nil
+	}
+	e.mu.Unlock()
+
+	dctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+	defer cancel()
+	sess, _, _, err := e.pool.DialDataUDP(dctx, &qyproto.DataOption{
+		SrcIP:   clientAddr.IP.String(),
+		SrcPort: uint32(clientAddr.Port),
+		Area:    e.cfg.ZoneFlag,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		_ = sess.Close()
+		return nil, net.ErrClosed
+	}
+	if existing, ok := e.udpMap[key]; ok {
+		existing.lastUsed = time.Now()
+		e.mu.Unlock()
+		_ = sess.Close()
+		return existing.sess, nil
+	}
+	e.udpMap[key] = &udpClientEntry{sess: sess, lastUsed: time.Now()}
+	e.mu.Unlock()
+
+	e.wg.Add(1)
+	go e.udpReplyLoop(key, clientAddr, sess)
+	return sess, nil
+}
+
+func (e *Engine) udpReplyLoop(key string, clientAddr *net.UDPAddr, sess *qyproto.UDPSession) {
+	defer e.wg.Done()
+	defer func() {
+		e.mu.Lock()
+		delete(e.udpMap, key)
+		e.mu.Unlock()
+		_ = sess.Close()
+	}()
+	buf := make([]byte, 2048)
+	for {
+		_ = sess.SetReadDeadline(time.Now().Add(60 * time.Second))
+		srcIP, srcPort, payload, err := sess.Recv(buf)
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				e.mu.Lock()
+				entry := e.udpMap[key]
+				idle := entry == nil || time.Since(entry.lastUsed) >= 60*time.Second
+				e.mu.Unlock()
+				if idle {
+					return
+				}
+				continue
+			}
+			return
+		}
+		if e.udpReplies != nil {
+			_ = e.udpReplies.SendFrom(srcIP, srcPort, clientAddr, payload, e.cfg.BypassMark)
+		} else {
+			_ = SendUDPFrom(srcIP, srcPort, clientAddr, payload, e.cfg.BypassMark)
+		}
+	}
+}
+
+func (e *Engine) statusLoop() {
+	defer e.wg.Done()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-ticker.C:
+			if e.cfg.OnStatus == nil || e.pool == nil {
+				continue
+			}
+			active := e.pool.ActiveLink()
+			if active == nil {
+				e.cfg.OnStatus("DISCONNECTED", 0, "")
+				continue
+			}
+			m := active.Metrics()
+			state := strings.ToUpper(m.State.String())
+			if m.State == qyproto.LinkHealthy {
+				state = "CONNECTED"
+			}
+			e.cfg.OnStatus(state, float64(m.RTT.Microseconds())/1000.0, m.EntryAddr)
+		}
+	}
+}
+
+// Close tears down nftables rules, listeners, UDP sessions, and the MultiLinkPool.
+func (e *Engine) Close() error {
+	e.once.Do(func() {
+		e.mu.Lock()
+		e.closed = true
+		e.mu.Unlock()
+
+		if e.cancel != nil {
+			e.cancel()
+		}
+		if e.redirector != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = e.redirector.Cleanup(cleanupCtx)
+			cancel()
+		}
+		if e.tcpLn != nil {
+			_ = e.tcpLn.Close()
+		}
+		if e.udpConn != nil {
+			_ = e.udpConn.Close()
+		}
+		e.mu.Lock()
+		for k, entry := range e.udpMap {
+			_ = entry.sess.Close()
+			delete(e.udpMap, k)
+		}
+		e.mu.Unlock()
+		e.wg.Wait()
+		if e.udpReplies != nil {
+			e.udpReplies.Close()
+		}
+		if e.pool != nil {
+			e.pool.Close()
+		}
+		qyproto.SetBypassMark(0)
+	})
+	return nil
+}

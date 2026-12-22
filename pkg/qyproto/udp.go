@@ -68,7 +68,7 @@ func DialDataUDP(ctx context.Context, addr string, opt *DataOption) (*UDPSession
 	if opt == nil {
 		return nil, nil, errors.New("qyproto: nil DataOption")
 	}
-	var dialer net.Dialer
+	dialer := newDialer()
 	raw, err := dialer.DialContext(ctx, "udp4", addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("qyproto: dial UDP %s: %w", addr, err)

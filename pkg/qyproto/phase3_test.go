@@ -319,3 +319,34 @@ func TestMultiLinkPoolFailover(t *testing.T) {
 		t.Fatalf("expected failover to backup after primary close, got %+v", active)
 	}
 }
+
+func TestLinkSessionWorkingPortCache(t *testing.T) {
+	ls := NewLinkSession("127.0.0.1:4201", nil, &ConnectAck{
+		ConnectID: "cache-test",
+		ConfigInfo: &ConfigInfo{
+			TCPDataPorts: []uint32{4201, 4465, 17270},
+			UDPDataPorts: []uint32{1215, 5633, 15659},
+		},
+	})
+	// Before caching, non-control ports come before controlPort 4201.
+	gotTCP := ls.PreferredTCPPorts()
+	if len(gotTCP) != 3 || gotTCP[0] != 4465 || gotTCP[2] != 4201 {
+		t.Fatalf("initial PreferredTCPPorts = %v, want [4465 17270 4201]", gotTCP)
+	}
+
+	ls.RecordWorkingTCP(17270, true)
+	gotTCP = ls.PreferredTCPPorts()
+	if gotTCP[0] != 17270 || gotTCP[2] != 4201 {
+		t.Fatalf("cached PreferredTCPPorts = %v, want 17270 first and 4201 last", gotTCP)
+	}
+	port, useTLS, ok := ls.WorkingTCP()
+	if !ok || port != 17270 || !useTLS {
+		t.Fatalf("WorkingTCP = (%d, %v, %v), want (17270, true, true)", port, useTLS, ok)
+	}
+
+	ls.RecordWorkingUDP(15659)
+	gotUDP := ls.PreferredUDPPorts()
+	if len(gotUDP) != 3 || gotUDP[0] != 15659 {
+		t.Fatalf("cached PreferredUDPPorts = %v, want 15659 first", gotUDP)
+	}
+}

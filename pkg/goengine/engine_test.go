@@ -1,0 +1,274 @@
+package goengine
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/lagofast/lagofast-vpn/pkg/qyproto"
+)
+
+func TestBuildNFTRulesScopedAndUnscoped(t *testing.T) {
+	scoped := BuildNFTRules(RedirectConfig{
+		TCPPort:    18080,
+		UDPPort:    18081,
+		BypassMark: 0x4c46,
+		CgroupPath: "lagofast.slice",
+		CIDRs:      []string{"47.84.0.0/16", "invalid-cidr"},
+		ExcludeIPs: []string{"216.133.159.134"},
+	})
+	for _, want := range []string{
+		"table inet lagofast_go",
+		"meta mark 0x4c46 return",
+		"216.133.159.134",
+		`socket cgroupv2 level 1 "lagofast.slice"`,
+		"47.84.0.0/16",
+		"redirect to :18080",
+		"tproxy ip to 127.0.0.1:18081 accept",
+	} {
+		if !strings.Contains(scoped, want) {
+			t.Fatalf("scoped rules missing %q:\n%s", want, scoped)
+		}
+	}
+	if strings.Contains(scoped, "invalid-cidr") {
+		t.Fatalf("invalid CIDR should be filtered out:\n%s", scoped)
+	}
+
+	unscoped := BuildNFTRules(RedirectConfig{TCPPort: 19000, UDPPort: 19001})
+	if strings.Contains(unscoped, "cgroupv2") {
+		t.Fatalf("unscoped rules should not contain cgroupv2 match:\n%s", unscoped)
+	}
+	if !strings.Contains(unscoped, "redirect to :19000") || !strings.Contains(unscoped, "tproxy ip to 127.0.0.1:19001") {
+		t.Fatalf("unscoped rules missing redirect/tproxy targets:\n%s", unscoped)
+	}
+}
+
+func TestParseOrigDstCmsg(t *testing.T) {
+	var data [16]byte
+	binary.LittleEndian.PutUint16(data[0:2], syscall.AF_INET)
+	binary.BigEndian.PutUint16(data[2:4], 4070)
+	copy(data[4:8], []byte{47, 84, 153, 123})
+
+	hdrSize := int(unsafe.Sizeof(syscall.Cmsghdr{}))
+	oob := make([]byte, syscall.CmsgSpace(len(data)))
+	hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+	hdr.Level = syscall.IPPROTO_IP
+	hdr.Type = ipOrigDstAddr
+	hdr.Len = uint64(syscall.CmsgLen(len(data)))
+	copy(oob[hdrSize:hdrSize+len(data)], data[:])
+
+	ip, port, err := ParseOrigDstCmsg(oob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ip.Equal(net.IPv4(47, 84, 153, 123)) || port != 4070 {
+		t.Fatalf("got %v:%d, want 47.84.153.123:4070", ip, port)
+	}
+}
+
+func TestEngineServeTCPConnMock(t *testing.T) {
+	// Mock DataTCP echo relay.
+	dataLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dataLn.Close()
+	dataPort := dataLn.Addr().(*net.TCPAddr).Port
+
+	go func() {
+		conn, err := dataLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, payload, err := qyproto.ReadDataFrame(conn)
+		if err != nil {
+			return
+		}
+		var opt qyproto.DataOption
+		if err := opt.Unmarshal(payload); err != nil {
+			return
+		}
+		ack := &qyproto.DataAck{Option: &qyproto.DataOption{ConnectID: opt.ConnectID, DstIP: opt.DstIP, DstPort: opt.DstPort}}
+		if err := qyproto.WriteDataFrame(conn, qyproto.DataVerPlain, ack.Marshal()); err != nil {
+			return
+		}
+		_, _ = io.Copy(conn, conn)
+	}()
+
+	// Mock CPL control server returning dataPort.
+	ctrlLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlLn.Close()
+	go func() {
+		conn, err := ctrlLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		mt, _, err := qyproto.ReadCPLFrame(conn)
+		if err != nil || mt != qyproto.CPLMsgConnect {
+			return
+		}
+		ack := &qyproto.ConnectAck{
+			Type:      3,
+			NodeID:    1,
+			ConnectID: "mock-go-engine",
+			ConfigInfo: &qyproto.ConfigInfo{
+				MTU:          1300,
+				TCPDataPorts: []uint32{uint32(dataPort)},
+				DataToken:    "tok",
+			},
+		}
+		_ = qyproto.WriteCPLFrame(conn, qyproto.CPLMsgConnectAck, ack.Marshal())
+		for {
+			t2, _, err := qyproto.ReadCPLFrame(conn)
+			if err != nil || t2 == qyproto.CPLMsgDisconnect {
+				return
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cc, ack, err := qyproto.DialControl(ctx, ctrlLn.Addr().String(), &qyproto.Connect{Type: 1, Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := qyproto.NewLinkSession(net.JoinHostPort("127.0.0.1", strconv.Itoa(ctrlLn.Addr().(*net.TCPAddr).Port)), cc, ack)
+	eng := New(Config{ZoneFlag: "sg"})
+	eng.pool = qyproto.NewMultiLinkPool(ls)
+	defer eng.Close()
+
+	clientEnd, proxyEnd := net.Pipe()
+	defer clientEnd.Close()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- eng.ServeTCPConn(ctx, proxyEnd, net.IPv4(47, 84, 153, 123), 4070)
+	}()
+
+	msg := []byte("hello-pure-go-engine")
+	if _, err := clientEnd.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(clientEnd, buf); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, msg) {
+		t.Fatalf("echo = %q, want %q", buf, msg)
+	}
+	_ = clientEnd.Close()
+	<-serveDone
+}
+
+func TestEngineDualLegRaceFallsBackToTCP(t *testing.T) {
+	dataLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dataLn.Close()
+	dataPort := dataLn.Addr().(*net.TCPAddr).Port
+
+	go func() {
+		conn, err := dataLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, payload, err := qyproto.ReadDataFrame(conn)
+		if err != nil {
+			return
+		}
+		var opt qyproto.DataOption
+		if err := opt.Unmarshal(payload); err != nil {
+			return
+		}
+		ack := &qyproto.DataAck{Option: &qyproto.DataOption{ConnectID: opt.ConnectID, DstIP: opt.DstIP, DstPort: opt.DstPort}}
+		if err := qyproto.WriteDataFrame(conn, qyproto.DataVerPlain, ack.Marshal()); err != nil {
+			return
+		}
+		_, _ = io.Copy(conn, conn)
+	}()
+
+	ctrlLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlLn.Close()
+	go func() {
+		conn, err := ctrlLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		mt, _, err := qyproto.ReadCPLFrame(conn)
+		if err != nil || mt != qyproto.CPLMsgConnect {
+			return
+		}
+		ack := &qyproto.ConnectAck{
+			Type:      3,
+			NodeID:    1,
+			ConnectID: "mock-race-engine",
+			ConfigInfo: &qyproto.ConfigInfo{
+				MTU:          1300,
+				TCPDataPorts: []uint32{uint32(dataPort)},
+				UDPDataPorts: []uint32{1}, // unreachable UDP/KCP port
+				DataToken:    "tok",
+			},
+		}
+		_ = qyproto.WriteCPLFrame(conn, qyproto.CPLMsgConnectAck, ack.Marshal())
+		for {
+			t2, _, err := qyproto.ReadCPLFrame(conn)
+			if err != nil || t2 == qyproto.CPLMsgDisconnect {
+				return
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cc, ack, err := qyproto.DialControl(ctx, ctrlLn.Addr().String(), &qyproto.Connect{Type: 1, Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := qyproto.NewLinkSession(net.JoinHostPort("127.0.0.1", strconv.Itoa(ctrlLn.Addr().(*net.TCPAddr).Port)), cc, ack)
+	eng := New(Config{ZoneFlag: "sg", UseKCPForTCP: true})
+	eng.pool = qyproto.NewMultiLinkPool(ls)
+	defer eng.Close()
+
+	clientEnd, proxyEnd := net.Pipe()
+	defer clientEnd.Close()
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- eng.ServeTCPConn(ctx, proxyEnd, net.IPv4(47, 84, 153, 123), 4070)
+	}()
+
+	msg := []byte("dual-leg-race-ok")
+	if _, err := clientEnd.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(clientEnd, buf); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, msg) {
+		t.Fatalf("echo = %q, want %q", buf, msg)
+	}
+	_ = clientEnd.Close()
+	<-serveDone
+}

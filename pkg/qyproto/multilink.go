@@ -54,9 +54,13 @@ type LinkSession struct {
 	missedHB   int
 	hbInterval time.Duration
 	hbMax      int
-	hbSentAt   time.Time
-	hbWaiting  bool
-	closed     bool
+	hbSentAt       time.Time
+	hbWaiting      bool
+	workingTCPPort uint32
+	workingTCPTLS  bool
+	hasWorkingTCP  bool
+	workingUDPPort uint32
+	closed         bool
 
 	done chan struct{}
 	once sync.Once
@@ -119,20 +123,79 @@ func (ls *LinkSession) Ack() *ConnectAck {
 	return ls.ack
 }
 
-// PreferredTCPPorts returns TCPDataPorts ordered with ports != controlPort first.
+// RecordWorkingTCP remembers the last port and transport (plain XOR7 vs TLS)
+// that completed a data-channel handshake on this link.
+func (ls *LinkSession) RecordWorkingTCP(port uint32, useTLS bool) {
+	ls.mu.Lock()
+	ls.workingTCPPort = port
+	ls.workingTCPTLS = useTLS
+	ls.hasWorkingTCP = true
+	ls.mu.Unlock()
+}
+
+// WorkingTCP returns the cached TCP data port and TLS preference, if any.
+func (ls *LinkSession) WorkingTCP() (port uint32, useTLS bool, ok bool) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return ls.workingTCPPort, ls.workingTCPTLS, ls.hasWorkingTCP
+}
+
+// RecordWorkingUDP remembers the last UDP data port that succeeded on this link.
+func (ls *LinkSession) RecordWorkingUDP(port uint32) {
+	ls.mu.Lock()
+	ls.workingUDPPort = port
+	ls.mu.Unlock()
+}
+
+// PreferredTCPPorts returns TCPDataPorts ordered with the last working port
+// first, then remaining ports != controlPort, then controlPort.
 func (ls *LinkSession) PreferredTCPPorts() []uint32 {
 	if ls.ack == nil || ls.ack.ConfigInfo == nil {
 		return nil
 	}
-	var diff, same []uint32
+	ls.mu.Lock()
+	cached := ls.workingTCPPort
+	hasCached := ls.hasWorkingTCP
+	ls.mu.Unlock()
+
+	var first, diff, same []uint32
 	for _, p := range ls.ack.ConfigInfo.TCPDataPorts {
-		if int(p) != ls.controlPort {
+		if hasCached && p == cached {
+			first = append(first, p)
+		} else if int(p) != ls.controlPort {
 			diff = append(diff, p)
 		} else {
 			same = append(same, p)
 		}
 	}
-	return append(diff, same...)
+	out := make([]uint32, 0, len(first)+len(diff)+len(same))
+	out = append(out, first...)
+	out = append(out, diff...)
+	out = append(out, same...)
+	return out
+}
+
+// PreferredUDPPorts returns UDPDataPorts ordered with the last working port first.
+func (ls *LinkSession) PreferredUDPPorts() []uint32 {
+	if ls.ack == nil || ls.ack.ConfigInfo == nil {
+		return nil
+	}
+	ls.mu.Lock()
+	cached := ls.workingUDPPort
+	ls.mu.Unlock()
+
+	if cached == 0 {
+		return append([]uint32(nil), ls.ack.ConfigInfo.UDPDataPorts...)
+	}
+	var first, rest []uint32
+	for _, p := range ls.ack.ConfigInfo.UDPDataPorts {
+		if p == cached {
+			first = append(first, p)
+		} else {
+			rest = append(rest, p)
+		}
+	}
+	return append(first, rest...)
 }
 
 func (ls *LinkSession) readLoop() {
@@ -309,15 +372,34 @@ func (p *MultiLinkPool) DialDataTCP(ctx context.Context, opt *DataOption) (net.C
 		if lopt.MTU == 0 {
 			lopt.MTU = ls.ack.ConfigInfo.MTU
 		}
+		cachedPort, cachedTLS, hasCached := ls.WorkingTCP()
 		for _, port := range ports {
 			addr := net.JoinHostPort(ls.entryIP, strconv.Itoa(int(port)))
+			tryTLSFirst := hasCached && port == cachedPort && cachedTLS
+			if tryTLSFirst {
+				conn, ack, err := DialDataTLS(ctx, addr, &lopt)
+				if err == nil {
+					ls.RecordWorkingTCP(port, true)
+					return conn, ack, ls, nil
+				}
+				lastErr = err
+				conn, ack, err = DialDataTCP(ctx, addr, &lopt)
+				if err == nil {
+					ls.RecordWorkingTCP(port, false)
+					return conn, ack, ls, nil
+				}
+				lastErr = err
+				continue
+			}
 			conn, ack, err := DialDataTCP(ctx, addr, &lopt)
 			if err == nil {
+				ls.RecordWorkingTCP(port, false)
 				return conn, ack, ls, nil
 			}
 			lastErr = err
 			conn, ack, err = DialDataTLS(ctx, addr, &lopt)
 			if err == nil {
+				ls.RecordWorkingTCP(port, true)
 				return conn, ack, ls, nil
 			}
 			lastErr = err
@@ -346,10 +428,11 @@ func (p *MultiLinkPool) DialDataUDP(ctx context.Context, opt *DataOption) (*UDPS
 		if lopt.MTU == 0 {
 			lopt.MTU = ls.ack.ConfigInfo.MTU
 		}
-		for _, port := range ls.ack.ConfigInfo.UDPDataPorts {
+		for _, port := range ls.PreferredUDPPorts() {
 			addr := net.JoinHostPort(ls.entryIP, strconv.Itoa(int(port)))
 			sess, ack, err := DialDataUDP(ctx, addr, &lopt)
 			if err == nil {
+				ls.RecordWorkingUDP(port)
 				return sess, ack, ls, nil
 			}
 			lastErr = err
@@ -378,10 +461,11 @@ func (p *MultiLinkPool) DialDataKCP(ctx context.Context, opt *DataOption) (*KCPC
 		if lopt.MTU == 0 {
 			lopt.MTU = ls.ack.ConfigInfo.MTU
 		}
-		for _, port := range ls.ack.ConfigInfo.UDPDataPorts {
+		for _, port := range ls.PreferredUDPPorts() {
 			addr := net.JoinHostPort(ls.entryIP, strconv.Itoa(int(port)))
 			conn, ack, err := DialDataKCP(ctx, addr, &lopt)
 			if err == nil {
+				ls.RecordWorkingUDP(port)
 				return conn, ack, ls, nil
 			}
 			lastErr = err

@@ -47,7 +47,7 @@ func DialControl(ctx context.Context, entryAddr string, req *Connect) (*ControlC
 	if req == nil {
 		return nil, nil, fmt.Errorf("qyproto: nil Connect request")
 	}
-	var dialer net.Dialer
+	dialer := newDialer()
 	conn, err := dialer.DialContext(ctx, "tcp4", entryAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("qyproto: dial control %s: %w", entryAddr, err)
@@ -65,7 +65,7 @@ func DialControlTLS(ctx context.Context, entryAddr string, req *Connect) (*Contr
 	if req == nil {
 		return nil, nil, fmt.Errorf("qyproto: nil Connect request")
 	}
-	var dialer net.Dialer
+	dialer := newDialer()
 	rawConn, err := dialer.DialContext(ctx, "tcp4", entryAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("qyproto: dial control TLS %s: %w", entryAddr, err)
