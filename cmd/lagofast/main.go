@@ -577,6 +577,9 @@ func main() {
 			fmt.Printf("Failed to execute %s: %v\n", targetBin, execErr)
 		}
 
+	case "probe-go":
+		runProbeGo(client, session, os.Args[2:])
+
 	case "nm-install":
 		installNetworkManagerPlugin()
 
