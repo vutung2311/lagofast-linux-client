@@ -1,4 +1,6 @@
-package tunnel
+//go:build linux
+
+package qyproto
 
 import (
 	"os"
@@ -17,14 +19,16 @@ func bbrAvailable() bool {
 	return slices.Contains(strings.Fields(string(raw)), "bbr")
 }
 
-func TestProtectSocketFD_TCPOptions(t *testing.T) {
+func TestTuneSocketFD_TCPOptions(t *testing.T) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("Socket TCP failed: %v", err)
 	}
 	defer unix.Close(fd)
 
-	protectSocketFD(fd, false)
+	if err := TuneSocketFD(fd, true, false); err != nil {
+		t.Fatalf("TuneSocketFD TCP failed: %v", err)
+	}
 
 	checks := []struct {
 		name  string
@@ -59,7 +63,7 @@ func TestProtectSocketFD_TCPOptions(t *testing.T) {
 	}
 }
 
-func TestProtectSocketFD_UDPOptions(t *testing.T) {
+func TestTuneSocketFD_UDPOptions(t *testing.T) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("Socket UDP failed: %v", err)
@@ -75,7 +79,9 @@ func TestProtectSocketFD_UDPOptions(t *testing.T) {
 		t.Fatalf("GetsockoptInt(SO_SNDBUF before) failed: %v", err)
 	}
 
-	protectSocketFD(fd, false)
+	if err := TuneSocketFD(fd, false, false); err != nil {
+		t.Fatalf("TuneSocketFD UDP failed: %v", err)
+	}
 
 	tos, err := unix.GetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TOS)
 	if err != nil {
@@ -105,22 +111,24 @@ func TestProtectSocketFD_UDPOptions(t *testing.T) {
 	if gotSnd < initSnd {
 		t.Fatalf("expected UDP SO_SNDBUF not shrunk below %d, got %d", initSnd, gotSnd)
 	}
-	if initRcv < 2*1024*1024 && gotRcv <= initRcv {
+	if initRcv < udpMinRcvBuf && gotRcv <= initRcv {
 		t.Fatalf("expected UDP SO_RCVBUF raised above %d, got %d", initRcv, gotRcv)
 	}
-	if initSnd < 1*1024*1024 && gotSnd <= initSnd {
+	if initSnd < udpMinSndBuf && gotSnd <= initSnd {
 		t.Fatalf("expected UDP SO_SNDBUF raised above %d, got %d", initSnd, gotSnd)
 	}
 }
 
-func TestProtectSocketFD_IPv6QoS(t *testing.T) {
+func TestTuneSocketFD_IPv6QoS(t *testing.T) {
 	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("Socket UDPv6 failed: %v", err)
 	}
 	defer unix.Close(fd)
 
-	protectSocketFD(fd, true)
+	if err := TuneSocketFD(fd, false, true); err != nil {
+		t.Fatalf("TuneSocketFD UDPv6 failed: %v", err)
+	}
 
 	tclass, err := unix.GetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_TCLASS)
 	if err != nil {

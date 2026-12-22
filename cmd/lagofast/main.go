@@ -249,7 +249,6 @@ func main() {
 		kcpTunnels := connCmd.Int("kcp-tunnels", 0, "Number of pooled KCP tunnel connections (1-6, 0=auto/3)")
 		tcpMultipathFlag := connCmd.String("tcp-multipath", "", "TCP multipath mode (hop_tcp_session): kcp (1 TCP + 1 KCP/UDP), dual (2 TCP + 1 KCP/UDP), tcp2 (2 TCP), or off (empty=auto)")
 		captureFlag := connCmd.String("capture", "game", "Capture scope: game (only game processes) or all (all traffic to game CIDRs)")
-		engineFlag := connCmd.String("engine", "native", "Data-plane engine: native (libproxy.so) or go (pure-Go transparent proxy)")
 		var gameNames, gamePaths stringList
 		connCmd.Var(&gameNames, "game-name", "Extra executable name to capture (repeatable, e.g. wwm.exe)")
 		connCmd.Var(&gamePaths, "game-path", "Game executable or launch script to capture (repeatable)")
@@ -270,11 +269,6 @@ func main() {
 			fmt.Println("Or run via pkexec:")
 			fmt.Printf("  pkexec env HOME=%s /usr/local/bin/lagofast %s\n", os.Getenv("HOME"), strings.Join(os.Args[1:], " "))
 			os.Exit(1)
-		}
-		engineMode := strings.ToLower(strings.TrimSpace(*engineFlag))
-		if engineMode != "native" && engineMode != "go" {
-			fmt.Printf("Error: -engine must be 'native' or 'go' (got %q)\n", *engineFlag)
-			return
 		}
 		captureMode, err := booster.ParseCaptureMode(*captureFlag)
 		if err != nil {
@@ -321,7 +315,6 @@ func main() {
 			KCPTunnels:       *kcpTunnels,
 			TCPMultipath:     tcpMultipath,
 			Capture:          captureMode,
-			EngineMode:       engineMode,
 			GameNames:        gameNames,
 			GamePaths:        gamePaths,
 			Logf:             func(format string, args ...any) { fmt.Printf(format, args...) },
@@ -337,12 +330,7 @@ func main() {
 		defer active.Close()
 
 		info := active.Info()
-		if info.EngineMode == "go" {
-			fmt.Printf("✓ Pure-Go transparent proxy active (Engine: go, Routes: %d)\n", info.RouteCount)
-		} else {
-			fmt.Printf("✓ QyProxy tunnel active on %s (IP: %s/%d, MTU: %d, Routes: %d)\n",
-				info.TunName, info.TunIP, info.PrefixLen, info.MTU, info.RouteCount)
-		}
+		fmt.Printf("✓ Pure-Go transparent proxy active (Routes: %d)\n", info.RouteCount)
 		fmt.Printf("Relay:      %s (%s:%d)\n", info.NodeName, info.NodeIP, info.NodePort)
 		if info.MultiHopSummary != "" {
 			fmt.Printf("Multi-hop:  %s\n", info.MultiHopSummary)

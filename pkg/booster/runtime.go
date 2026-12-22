@@ -2,7 +2,6 @@ package booster
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -214,7 +213,6 @@ func BuildTunnelConfig(p TunnelConfigParams) map[string]interface{} {
 type ActiveTunnel struct {
 	info            TunnelInfo
 	runCancel       context.CancelFunc
-	engineStarted   bool
 	goEngine        *goengine.Engine
 	tunDev          *tunnel.Device
 	bypassMu        sync.Mutex
@@ -225,9 +223,7 @@ type ActiveTunnel struct {
 	statusMu        sync.Mutex
 	status          LiveStatus
 	scoperDone      chan struct{}
-	kcpMonDone      chan struct{}
 	roamDone        chan struct{}
-	eventDone       chan struct{}
 	doneCh          chan error
 	closeOnce       sync.Once
 	closeErr        error
@@ -262,14 +258,11 @@ func (t *ActiveTunnel) Done() <-chan error {
 	return t.doneCh
 }
 
-// Close tears down process scoping, netfilter marks, routes, the QyProxy engine, and TUN cleanly.
+// Close tears down process scoping, netfilter rules, routes, the pure-Go engine, and TUN cleanly.
 func (t *ActiveTunnel) Close() error {
 	t.closeOnce.Do(func() {
 		if t.runCancel != nil {
 			t.runCancel()
-		}
-		if t.engineStarted {
-			tunnel.DefaultEngine.SetEventHandler(nil)
 		}
 		waitWorkers := func(ch <-chan struct{}, timeout time.Duration) {
 			if ch == nil {
@@ -280,9 +273,7 @@ func (t *ActiveTunnel) Close() error {
 			case <-time.After(timeout):
 			}
 		}
-		waitWorkers(t.kcpMonDone, 2*time.Second)
 		waitWorkers(t.roamDone, 2*time.Second)
-		waitWorkers(t.eventDone, 2*time.Second)
 		waitWorkers(t.scoperDone, 2*time.Second)
 
 		var errs []error
@@ -301,10 +292,6 @@ func (t *ActiveTunnel) Close() error {
 			if err := t.goEngine.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("close go engine: %w", err))
 			}
-		}
-		if t.engineStarted {
-			tunnel.DefaultEngine.Stop()
-			tunnel.DefaultEngine.SetBypassMark(0)
 		}
 		if t.tunDev != nil {
 			if err := t.tunDev.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -447,7 +434,6 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	}
 	nodePort := defaultFallbackNodePort
 	nodeName := ""
-	groupID := 320
 	var nodeRTT time.Duration
 
 	if nodeIP != "" {
@@ -459,9 +445,6 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 			nodeIP = candidateNodes[0].NodeIP
 			nodePort = candidateNodes[0].Port
 			nodeName = candidateNodes[0].NodeName
-			if candidateNodes[0].GroupID > 0 {
-				groupID = candidateNodes[0].GroupID
-			}
 		}
 	} else {
 		var bestNode *model.NodeItem
@@ -483,9 +466,6 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 			nodeIP = bestNode.NodeIP
 			nodePort = bestNode.Port
 			nodeName = bestNode.NodeName
-			if bestNode.GroupID > 0 {
-				groupID = bestNode.GroupID
-			}
 			logf("[LagoFast] Selected optimal node: %s (%s:%d) [RTT: %v]\n", bestNode.NodeName, bestNode.NodeIP, bestNode.Port, nodeRTT)
 		}
 	}
@@ -576,7 +556,6 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		active.info.GatewayIface = gwDev
 	}
 	cleanupBypass, routeErr := tunnel.SetupBypassRoutes(nodeIP, bypassCIDRs)
-	bypassOK := (routeErr == nil)
 	if routeErr != nil {
 		logf("[LagoFast] Warning setting bypass routes: %v\n", routeErr)
 	} else {
@@ -593,11 +572,9 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	accountName := opts.Session.Account
 	plainPwd := defaultFallbackPwd
 	zoneFlag := defaultFallbackZoneFlag
-	var acctCustom map[string]interface{}
 	if acctRes.err != nil {
 		logf("[LagoFast] Warning: GetAcctDetailAll failed (%v), using default credentials\n", acctRes.err)
 	} else if acctRes.detail != nil {
-		acctCustom = acctRes.detail.CustomConfig
 		if acctRes.detail.Auth.AccountName != "" {
 			accountName = acctRes.detail.Auth.AccountName
 		}
@@ -622,6 +599,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		}
 	}
 	active.info.CaptureMode = mode
+	bypassMark := 0
 	if mode == CaptureGame {
 		active.info.CaptureNames = matcher.Names()
 		active.info.CapturePaths = append([]string(nil), opts.GamePaths...)
@@ -639,240 +617,127 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		active.cgroup = cg
 		active.info.CaptureGroup = cg.RelPath()
 		scope = tunnel.CgroupScope{Path: cg.RelPath()}
-		tunnel.DefaultEngine.SetBypassMark(tunnel.BypassSocketMark)
+		bypassMark = tunnel.BypassSocketMark
+	}
+
+	active.info.EngineMode = "go"
+
+	var subnetRes subnetResult
+	select {
+	case subnetRes = <-subnetCh:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	var combinedCIDRs []string
+	if subnetRes.err != nil {
+		logf("[LagoFast] Warning: dynamic routing subnets lookup failed: %v\n", subnetRes.err)
 	} else {
-		tunnel.DefaultEngine.SetBypassMark(0)
-	}
-
-	engineMode := strings.ToLower(strings.TrimSpace(opts.EngineMode))
-	if engineMode == "" {
-		engineMode = "native"
-	}
-	active.info.EngineMode = engineMode
-	if engineMode == "go" {
-		var subnetRes subnetResult
-		select {
-		case subnetRes = <-subnetCh:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		var combinedCIDRs []string
-		if subnetRes.err != nil {
-			logf("[LagoFast] Warning: dynamic routing subnets lookup failed: %v\n", subnetRes.err)
-		} else {
-			seen := make(map[string]bool, len(subnetRes.cidrs))
-			for _, c := range subnetRes.cidrs {
-				if !seen[c] {
-					seen[c] = true
-					combinedCIDRs = append(combinedCIDRs, c)
-				}
+		seen := make(map[string]bool, len(subnetRes.cidrs))
+		for _, c := range subnetRes.cidrs {
+			if !seen[c] {
+				seen[c] = true
+				combinedCIDRs = append(combinedCIDRs, c)
 			}
 		}
+	}
 
-		var targets []goengine.LinkTarget
-		if mhPlan != nil && len(mhPlan.Chosen) > 0 {
-			for _, ch := range mhPlan.Chosen {
-				var ordered []api.HopPathEntry
-				var entryPort int
-				for _, p := range ch.Path {
-					if p.IP == ch.PublicIP {
-						ordered = append(ordered, p)
-						if len(p.TCPPort) > 0 {
-							entryPort = p.TCPPort[0]
-						}
-						break
-					}
-				}
-				for _, p := range ch.Path {
-					if p.IP != ch.PublicIP {
-						ordered = append(ordered, p)
-					}
-				}
-				if entryPort <= 0 {
-					continue
-				}
-				var hops []qyproto.NodeInfo
-				for i, p := range ordered {
-					var port uint32
+	// Best-effort TUN device so NetworkManager's Ip4Config (tundev) reports Connected.
+	localIP := net.ParseIP(defaultTunIPStr).To4()
+	if tunDev, terr := tunnel.OpenTun(tunName, mtu); terr == nil {
+		active.tunDev = tunDev
+		active.info.TunName = tunDev.Name
+		active.info.MTU = tunDev.MTU
+		if err := tunDev.SetIP(localIP, net.CIDRMask(24, 32)); err == nil {
+			active.info.TunIP = localIP
+		}
+	}
+
+	var targets []goengine.LinkTarget
+	if mhPlan != nil && len(mhPlan.Chosen) > 0 {
+		for _, ch := range mhPlan.Chosen {
+			var ordered []api.HopPathEntry
+			var entryPort int
+			for _, p := range ch.Path {
+				if p.IP == ch.PublicIP {
+					ordered = append(ordered, p)
 					if len(p.TCPPort) > 0 {
-						port = uint32(p.TCPPort[0])
+						entryPort = p.TCPPort[0]
 					}
-					var bTCP, bUDP []uint32
-					for _, tp := range p.TCPPort {
-						bTCP = append(bTCP, uint32(tp))
-					}
-					for _, up := range p.UDPPort {
-						bUDP = append(bUDP, uint32(up))
-					}
-					hops = append(hops, qyproto.NodeInfo{
-						IP:             p.IP,
-						Port:           port,
-						Protocol:       1,
-						Index:          uint32(i + 1),
-						BackupTCPPorts: bTCP,
-						BackupUDPPorts: bUDP,
-					})
+					break
 				}
-				targets = append(targets, goengine.LinkTarget{
-					EntryAddr: net.JoinHostPort(ch.PublicIP, strconv.Itoa(entryPort)),
-					Hops:      hops,
-				})
 			}
-		}
-		if len(targets) == 0 {
-			targets = []goengine.LinkTarget{{
-				EntryAddr: net.JoinHostPort(nodeIP, strconv.Itoa(nodePort)),
-				Hops: []qyproto.NodeInfo{{
-					IP:             nodeIP,
-					Port:           uint32(nodePort),
+			for _, p := range ch.Path {
+				if p.IP != ch.PublicIP {
+					ordered = append(ordered, p)
+				}
+			}
+			if entryPort <= 0 {
+				continue
+			}
+			var hops []qyproto.NodeInfo
+			for i, p := range ordered {
+				var port uint32
+				if len(p.TCPPort) > 0 {
+					port = uint32(p.TCPPort[0])
+				}
+				var bTCP, bUDP []uint32
+				for _, tp := range p.TCPPort {
+					bTCP = append(bTCP, uint32(tp))
+				}
+				for _, up := range p.UDPPort {
+					bUDP = append(bUDP, uint32(up))
+				}
+				hops = append(hops, qyproto.NodeInfo{
+					IP:             p.IP,
+					Port:           port,
 					Protocol:       1,
-					Index:          1,
-					BackupTCPPorts: []uint32{uint32(nodePort)},
-				}},
-			}}
-		}
-
-		now := time.Now()
-		active.status = LiveStatus{
-			Active:          true,
-			GameID:          active.info.GameID,
-			ZoneID:          active.info.ZoneID,
-			NodeName:        active.info.NodeName,
-			NodeIP:          active.info.NodeIP,
-			RouteCount:      len(combinedCIDRs),
-			MultiHopLinks:   len(targets),
-			MultiHopSummary: active.info.MultiHopSummary,
-			KCPMode:         string(active.info.KCPMode),
-			KCPTunnels:      active.info.KCPTunnels,
-			TCPMultipath:    string(active.info.TCPMultipath),
-			CaptureMode:     string(active.info.CaptureMode),
-			CaptureGroup:    active.info.CaptureGroup,
-			EngineMode:      "go",
-			EngineState:     "CONNECTING",
-			StartedAt:       now,
-			UpdatedAt:       now,
-		}
-		if active.info.GatewayIP != nil {
-			active.status.GatewayIP = active.info.GatewayIP.String()
-			active.status.GatewayIface = active.info.GatewayIface
-		}
-
-		var excludeIPs []string
-		for _, ip := range bypassIPs {
-			if ip != nil {
-				excludeIPs = append(excludeIPs, ip.String())
-			}
-		}
-
-		eng := goengine.New(goengine.Config{
-			Links:        targets,
-			Username:     accountName,
-			Password:     plainPwd,
-			AreaID:       uint32(zoneID),
-			GameID:       strconv.Itoa(opts.GameID),
-			ZoneFlag:     zoneFlag,
-			BypassMark:   tunnel.BypassSocketMark,
-			UseKCPForTCP: tcpMPMode == tunnel.TCPMultipathKCP,
-			CgroupPath:   scope.Path,
-			CIDRs:        combinedCIDRs,
-			ExcludeIPs:   excludeIPs,
-			Logf:         logf,
-			OnStatus: func(state string, rttMs float64, activeLink string) {
-				active.updateStatus(func(st *LiveStatus) {
-					st.EngineState = state
-					st.TunnelDelayMs = int(rttMs + 0.5)
-					if activeLink != "" {
-						st.NodeIP = activeLink
-					}
+					Index:          uint32(i + 1),
+					BackupTCPPorts: bTCP,
+					BackupUDPPorts: bUDP,
 				})
-			},
-		})
-		if err := eng.Start(runCtx); err != nil {
-			_ = eng.Close()
-			return nil, fmt.Errorf("start pure-Go engine: %w", err)
+			}
+			targets = append(targets, goengine.LinkTarget{
+				EntryAddr: net.JoinHostPort(ch.PublicIP, strconv.Itoa(entryPort)),
+				Hops:      hops,
+			})
 		}
-		active.goEngine = eng
-		active.info.RouteCount = len(combinedCIDRs)
-		active.info.ActiveCIDRs = combinedCIDRs
-		active.updateStatus(func(st *LiveStatus) {
-			st.EngineState = "CONNECTED"
-		})
-
-		if scope.Enabled() {
-			scoper := &procscope.Scoper{Matcher: matcher, Cgroup: active.cgroup, Logf: logf}
-			done := make(chan struct{})
-			active.scoperDone = done
-			go func() {
-				defer close(done)
-				if serr := scoper.Run(runCtx); serr != nil && runCtx.Err() == nil {
-					active.doneCh <- serr
-				}
-			}()
-		}
-		committed = true
-		return active, nil
 	}
-
-	tunDev, err := tunnel.OpenTun(tunName, mtu)
-	if err != nil {
-		return nil, fmt.Errorf("open TUN %s: %w", tunName, err)
-	}
-	active.tunDev = tunDev
-	active.info.TunName = tunDev.Name
-	active.info.MTU = tunDev.MTU
-
-	var mhLinks []map[string]interface{}
-	if mhPlan != nil {
-		mhLinks = mhPlan.Links
-	}
-	tunnelCfg := BuildTunnelConfig(TunnelConfigParams{
-		NodeIP:      nodeIP,
-		NodePort:    nodePort,
-		GroupID:     groupID,
-		Token:       opts.Session.Token,
-		AccountName: accountName,
-		PlainPwd:    plainPwd,
-		ZoneID:      zoneID,
-		ZoneFlag:    zoneFlag,
-		TunName:     tunDev.Name,
-		GameID:      opts.GameID,
-		AcctCustom:   acctCustom,
-		KCP:          kcpCfg.Enabled(),
-		KCPMode:      kcpCfg.Mode,
-		KCPTunnels:   kcpCfg.TunnelCount,
-		TCPMultipath: tcpMPMode,
-		MultiLinks:   mhLinks,
-	})
-	cfgBytes, err := json.Marshal(tunnelCfg)
-	if err != nil {
-		return nil, fmt.Errorf("marshal tunnel config: %w", err)
+	if len(targets) == 0 {
+		targets = []goengine.LinkTarget{{
+			EntryAddr: net.JoinHostPort(nodeIP, strconv.Itoa(nodePort)),
+			Hops: []qyproto.NodeInfo{{
+				IP:             nodeIP,
+				Port:           uint32(nodePort),
+				Protocol:       1,
+				Index:          1,
+				BackupTCPPorts: []uint32{uint32(nodePort)},
+			}},
+		}}
 	}
 
 	if opts.OnEngineStarting != nil {
 		opts.OnEngineStarting()
 	}
-	if err := tunnel.DefaultEngine.Init(""); err != nil {
-		return nil, fmt.Errorf("init QyProxy engine: %w", err)
-	}
 
 	now := time.Now()
 	active.status = LiveStatus{
-		Active:          false,
+		Active:          true,
 		GameID:          active.info.GameID,
 		ZoneID:          active.info.ZoneID,
 		TunName:         active.info.TunName,
+		TunIP:           active.info.TunIP.String(),
 		MTU:             active.info.MTU,
 		NodeName:        active.info.NodeName,
 		NodeIP:          active.info.NodeIP,
-		MultiHopLinks:   active.info.MultiHopLinks,
+		RouteCount:      len(combinedCIDRs),
+		MultiHopLinks:   len(targets),
 		MultiHopSummary: active.info.MultiHopSummary,
 		KCPMode:         string(active.info.KCPMode),
 		KCPTunnels:      active.info.KCPTunnels,
 		TCPMultipath:    string(active.info.TCPMultipath),
-		TCPSessions:     active.info.TCPSessions,
-		UDPSessions:     active.info.UDPSessions,
 		CaptureMode:     string(active.info.CaptureMode),
 		CaptureGroup:    active.info.CaptureGroup,
+		EngineMode:      "go",
 		EngineState:     "CONNECTING",
 		StartedAt:       now,
 		UpdatedAt:       now,
@@ -882,84 +747,49 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		active.status.GatewayIface = active.info.GatewayIface
 	}
 
-	eventCh := make(chan tunnel.EngineEvent, 32)
-	tunnel.DefaultEngine.SetEventHandler(func(ev tunnel.EngineEvent) {
-		select {
-		case eventCh <- ev:
-		default:
+	var excludeIPs []string
+	for _, ip := range bypassIPs {
+		if ip != nil {
+			excludeIPs = append(excludeIPs, ip.String())
 		}
+	}
+
+	eng := goengine.New(goengine.Config{
+		Links:        targets,
+		Username:     accountName,
+		Password:     plainPwd,
+		AreaID:       uint32(zoneID),
+		GameID:       strconv.Itoa(opts.GameID),
+		ZoneFlag:     zoneFlag,
+		BypassMark:   bypassMark,
+		UseKCPForTCP: tcpMPMode == tunnel.TCPMultipathKCP,
+		CgroupPath:   scope.Path,
+		CIDRs:        combinedCIDRs,
+		ExcludeIPs:   excludeIPs,
+		Logf:         logf,
+		OnStatus: func(state string, rttMs float64, activeLink string) {
+			active.updateStatus(func(st *LiveStatus) {
+				st.EngineState = state
+				st.TunnelDelayMs = int(rttMs + 0.5)
+				if activeLink != "" {
+					st.NodeIP = activeLink
+				}
+			})
+		},
 	})
-	eventDone := make(chan struct{})
-	active.eventDone = eventDone
-	go func() {
-		defer close(eventDone)
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case ev := <-eventCh:
-				if ev.S2 == "CONNECTED" || ev.S2 == "CONNECTING" {
-					state := ev.S2
-					active.updateStatus(func(st *LiveStatus) {
-						st.EngineState = state
-					})
-					continue
-				}
-				if snap, ok := tunnel.ParseDelayEvent(ev); ok {
-					active.updateStatus(func(st *LiveStatus) {
-						st.LocalDelayMs = snap.LocalDelayMs
-						st.TunnelDelayMs = snap.TunnelDelayMs
-						st.TunnelLossPct = snap.TunnelLossPct
-					})
-					continue
-				}
-				if reason, fatal := tunnel.ClassifyFatalEvent(ev); fatal {
-					if runCtx.Err() == nil {
-						logf("[LagoFast] Engine fatal event: %s\n", reason)
-						if tunnel.IsAuthFailureEvent(ev) {
-							active.emitDoneError(fmt.Errorf("%w: %s", ErrAuthFailed, reason))
-						} else {
-							active.emitDoneError(fmt.Errorf("engine %s", reason))
-						}
-					}
-					return
-				}
-			}
-		}
-	}()
-
-	active.engineStarted = true
-	if err := tunnel.DefaultEngine.Start(string(cfgBytes), int(tunDev.File.Fd())); err != nil {
-		tunnel.DefaultEngine.SetEventHandler(nil)
-		return nil, fmt.Errorf("start QyProxy engine: %w", err)
+	if err := eng.Start(runCtx); err != nil {
+		_ = eng.Close()
+		return nil, fmt.Errorf("start pure-Go engine: %w", err)
 	}
-
-	if kcpCfg.Mode == tunnel.KCPModeAuto {
-		monitorTargetIP := nodeIP
-		assumeReachable := false
-		if mhPlan != nil && len(mhPlan.Chosen) > 0 && mhPlan.Chosen[0].PublicIP != "" {
-			monitorTargetIP = mhPlan.Chosen[0].PublicIP
-			assumeReachable = true
-		}
-		monDone := make(chan struct{})
-		active.kcpMonDone = monDone
-		mon := &KCPMonitor{
-			TargetIP:        monitorTargetIP,
-			AssumeReachable: assumeReachable,
-			PushFn: func(v, l float64) error {
-				active.updateStatus(func(st *LiveStatus) {
-					st.JitterMs = v
-					st.MonitorLossPct = l
-				})
-				return tunnel.DefaultEngine.UpdateKCPMetrics(v, l)
-			},
-			Logf: logf,
-		}
-		go func() {
-			defer close(monDone)
-			mon.Run(runCtx)
-		}()
+	active.goEngine = eng
+	active.info.RouteCount = len(combinedCIDRs)
+	active.info.ActiveCIDRs = combinedCIDRs
+	if err := tunnel.WriteActiveSubnets("", combinedCIDRs); err != nil {
+		logf("[LagoFast] Warning writing active subnets file: %v\n", err)
 	}
+	active.updateStatus(func(st *LiveStatus) {
+		st.EngineState = "CONNECTED"
+	})
 
 	if active.info.GatewayIP != nil && active.info.GatewayIface != "" {
 		roamDone := make(chan struct{})
@@ -990,65 +820,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		}()
 	}
 
-	localIP := net.ParseIP(defaultTunIPStr).To4()
-	if err := tunDev.SetIP(localIP, net.CIDRMask(24, 32)); err != nil {
-		logf("[LagoFast] Warning: failed to configure IP on %s: %v\n", tunDev.Name, err)
-	}
-	active.info.TunIP = localIP
-
-	var subnetRes subnetResult
-	select {
-	case subnetRes = <-subnetCh:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	var combinedCIDRs []string
-	if subnetRes.err != nil {
-		logf("[LagoFast] Warning: dynamic routing subnets lookup failed: %v\n", subnetRes.err)
-	} else {
-		seen := make(map[string]bool, len(subnetRes.cidrs))
-		for _, c := range subnetRes.cidrs {
-			if !seen[c] {
-				seen[c] = true
-				combinedCIDRs = append(combinedCIDRs, c)
-			}
-		}
-	}
-
-	excludeIP := ""
-	if !bypassOK {
-		excludeIP = nodeIP
-	}
-
-	var activeCIDRs []string
 	if scope.Enabled() {
-		var cleanupTun func()
-		activeCIDRs, cleanupTun, err = tunnel.SetupPolicyTunRoutes(
-			tunDev.Name,
-			excludeIP,
-			tunnel.ScopeRouteTable,
-			tunnel.ScopeRouteMark,
-			tunnel.ScopeRulePriority,
-			combinedCIDRs,
-		)
-		if err != nil {
-			return nil, err
-		}
-		active.tunRouteCleanup = cleanupTun
-
-		if err := tunnel.SetLooseReversePathFilter(tunDev.Name); err != nil {
-			return nil, err
-		}
-		marker, merr := tunnel.NewScopeMarker("", scope, nil)
-		if merr != nil {
-			return nil, fmt.Errorf("init capture marker: %w", merr)
-		}
-		if err := marker.Install(ctx, bypassIPs, tunnel.ParseCIDRs(activeCIDRs)); err != nil {
-			return nil, err
-		}
-		active.marker = marker
-
 		scoper := &procscope.Scoper{Matcher: matcher, Cgroup: active.cgroup, Logf: logf}
 		done := make(chan struct{})
 		active.scoperDone = done
@@ -1058,24 +830,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 				active.doneCh <- serr
 			}
 		}()
-	} else {
-		var cleanupTun func()
-		activeCIDRs, cleanupTun = tunnel.SetupTunRoutes(tunDev.Name, excludeIP, combinedCIDRs)
-		active.tunRouteCleanup = cleanupTun
 	}
-
-	active.info.ActiveCIDRs = activeCIDRs
-	active.info.RouteCount = len(activeCIDRs)
-	if err := tunnel.WriteActiveSubnets("", activeCIDRs); err != nil {
-		logf("[LagoFast] Warning writing active subnets file: %v\n", err)
-	}
-	active.updateStatus(func(st *LiveStatus) {
-		st.Active = true
-		st.TunIP = localIP.String()
-		st.RouteCount = len(activeCIDRs)
-		st.CaptureMode = string(active.info.CaptureMode)
-		st.CaptureGroup = active.info.CaptureGroup
-	})
 
 	committed = true
 	return active, nil

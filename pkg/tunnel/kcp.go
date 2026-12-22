@@ -3,6 +3,7 @@ package tunnel
 import (
 	"fmt"
 	"math"
+	"os"
 	"strings"
 )
 
@@ -328,9 +329,11 @@ func BuildGameConfigWithKCP(acctCustom map[string]interface{}, kcpCfg KCPConfig)
 	// For PC games connecting directly by IP rather than DNS fake-IP,
 	// enableProxyModeDNS MUST be false so lwIP does not drop direct IP sessions.
 	gameConfig["enableProxyModeDNS"] = false
-	// DEBUG logging makes the native engine write synchronously from its packet
-	// threads. Pin after merging; set LAGOFAST_NATIVE_DEBUG=1 to diagnose.
-	gameConfig["log_level"] = NativeLogLevel()
+	if v := os.Getenv("LAGOFAST_NATIVE_DEBUG"); v != "" && v != "0" {
+		gameConfig["log_level"] = "DEBUG"
+	} else {
+		gameConfig["log_level"] = "INFO"
+	}
 	return gameConfig
 }
 
