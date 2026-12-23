@@ -616,11 +616,40 @@ func (e *Engine) udpReplyLoop(key udpClientKey, clientAddr *net.UDPAddr, sess *q
 	}
 }
 
+// shouldProactiveFailover implements ShortAuthControlSession-style degradation
+// detection: triggers failover after 3 consecutive degraded heartbeat ticks when
+// a backup link exists and the 60s cooldown has elapsed.
+func shouldProactiveFailover(state qyproto.LinkState, rtt, baseline time.Duration, degradedStreak int, hasBackup bool, sinceLastFailover time.Duration) (nextStreak int, trigger bool) {
+	if !hasBackup {
+		return 0, false
+	}
+	degraded := state == qyproto.LinkDegraded
+	if !degraded && baseline > 0 && rtt > 0 && rtt > baseline*5/2 && rtt-baseline >= 40*time.Millisecond {
+		degraded = true
+	}
+	if !degraded {
+		return 0, false
+	}
+	nextStreak = degradedStreak + 1
+	if nextStreak >= 3 && sinceLastFailover >= 60*time.Second {
+		return nextStreak, true
+	}
+	return nextStreak, false
+}
+
 func (e *Engine) statusLoop() {
 	defer e.wg.Done()
 	defer e.recoverPanic("statusLoop")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+
+	var (
+		lastEntry      string
+		baselineRTT    time.Duration
+		degradedStreak int
+		lastFailover   time.Time
+	)
+	hasBackup := len(e.cfg.Links) > 1
 	for {
 		select {
 		case <-e.ctx.Done():
@@ -641,11 +670,40 @@ func (e *Engine) statusLoop() {
 					}
 					continue
 				}
+				lastFailover = time.Now()
+				baselineRTT = 0
+				degradedStreak = 0
+			}
+			m := active.Metrics()
+			if m.EntryAddr != lastEntry {
+				lastEntry = m.EntryAddr
+				baselineRTT = 0
+				degradedStreak = 0
+			}
+			if m.State == qyproto.LinkHealthy && m.RTT > 0 && (baselineRTT == 0 || m.RTT < baselineRTT) {
+				baselineRTT = m.RTT
+			}
+			since := time.Hour
+			if !lastFailover.IsZero() {
+				since = time.Since(lastFailover)
+			}
+			var trigger bool
+			degradedStreak, trigger = shouldProactiveFailover(m.State, m.RTT, baselineRTT, degradedStreak, hasBackup, since)
+			if trigger {
+				e.logf("[GoEngine] Active link %s degraded (state=%s rtt=%v baseline=%v); failing over to backup\n",
+					m.EntryAddr, m.State, m.RTT, baselineRTT)
+				if next := e.failoverReconnect(); next != nil {
+					active = next
+					m = active.Metrics()
+					lastEntry = m.EntryAddr
+					baselineRTT = 0
+					degradedStreak = 0
+					lastFailover = time.Now()
+				}
 			}
 			if e.cfg.OnStatus == nil {
 				continue
 			}
-			m := active.Metrics()
 			state := strings.ToUpper(m.State.String())
 			if m.State == qyproto.LinkHealthy {
 				state = "CONNECTED"

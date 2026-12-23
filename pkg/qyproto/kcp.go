@@ -109,6 +109,12 @@ type KCP struct {
 	nocwnd     int
 	stream     bool
 
+	// Loss-adaptive duplication state ported from libproxy.so 2.6.3 ikcp_adjust_loss.
+	dupCount        uint8
+	sentPackets     uint32
+	lostPackets     uint32
+	lossWindowStart uint32
+
 	sndQueue []kcpSegment
 	rcvQueue []kcpSegment
 	sndBuf   []kcpSegment
@@ -133,6 +139,7 @@ func NewKCP(conv uint32, output func([]byte)) *KCP {
 		interval: kcpInterval,
 		tsFlush:  kcpInterval,
 		deadLink: kcpDeadLink,
+		dupCount: 1,
 		outBuf:   make([]byte, (kcpMTUDef+kcpOverhead)*3),
 	}
 	return k
@@ -537,6 +544,35 @@ func (k *KCP) wndUnused() uint16 {
 }
 
 // Update advances the KCP clock to current (milliseconds) and flushes when due.
+// DupCount returns the current adaptive packet-duplication factor (1 = normal, 2 = dup).
+func (k *KCP) DupCount() int {
+	if k == nil || k.dupCount < 1 {
+		return 1
+	}
+	return int(k.dupCount)
+}
+
+// AdjustLoss mirrors libproxy.so 2.6.3 ikcp_adjust_loss: enables 2x fresh-packet
+// duplication when observed loss reaches >=2%, and resets to 1x below 0.5%.
+func (k *KCP) AdjustLoss(current uint32) {
+	if k.lossWindowStart == 0 {
+		k.lossWindowStart = current
+		return
+	}
+	if k.sentPackets < 20 || timeDiff(current, k.lossWindowStart) < 1000 {
+		return
+	}
+	lossRatio := float64(k.lostPackets) / float64(k.sentPackets)
+	if lossRatio >= 0.02 {
+		k.dupCount = 2
+	} else if lossRatio < 0.005 {
+		k.dupCount = 1
+	}
+	k.sentPackets = 0
+	k.lostPackets = 0
+	k.lossWindowStart = current
+}
+
 func (k *KCP) Update(current uint32) {
 	k.current = current
 	if !k.updated {
@@ -555,6 +591,7 @@ func (k *KCP) Update(current uint32) {
 		}
 		k.Flush()
 	}
+	k.AdjustLoss(current)
 }
 
 // Flush immediately transmits pending ACKs, window probes, and data segments.
@@ -698,7 +735,16 @@ func (k *KCP) Flush() {
 			seg.ts = current
 			seg.wnd = wnd
 			seg.una = una
+			k.sentPackets++
+			if seg.xmit > 1 {
+				k.lostPackets++
+			}
 			writeSeg(*seg)
+			if seg.xmit == 1 && k.dupCount > 1 {
+				for d := uint8(1); d < k.dupCount; d++ {
+					writeSeg(*seg)
+				}
+			}
 			if seg.xmit >= k.deadLink {
 				k.state = 0xffffffff
 			}

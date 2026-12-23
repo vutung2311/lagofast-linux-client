@@ -407,3 +407,77 @@ func TestMultiLinkPoolReplaceLinks(t *testing.T) {
 		t.Fatalf("expected active link 'new' after ReplaceLinks, got %+v", active)
 	}
 }
+
+func TestKCPAdaptiveLossDuplication(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	lossPct := 15
+	var toB, toA [][]byte
+	const conv = 0x51525354
+
+	a := NewKCP(conv, func(pkt []byte) {
+		if rng.Intn(100) < lossPct {
+			return
+		}
+		toB = append(toB, append([]byte(nil), pkt...))
+	})
+	b := NewKCP(conv, func(pkt []byte) {
+		if rng.Intn(100) < lossPct {
+			return
+		}
+		toA = append(toA, append([]byte(nil), pkt...))
+	})
+	a.NoDelay(1, 10, 2, 1)
+	b.NoDelay(1, 10, 2, 1)
+	a.WndSize(128, 128)
+	b.WndSize(128, 128)
+	a.SetMTU(1300)
+	b.SetMTU(1300)
+
+	if a.DupCount() != 1 {
+		t.Fatalf("initial DupCount = %d, want 1", a.DupCount())
+	}
+
+	var now uint32 = 1000
+	step := func(ticks int) {
+		buf := make([]byte, 2048)
+		for i := 0; i < ticks; i++ {
+			now += 10
+			a.Update(now)
+			b.Update(now)
+			inB := toB
+			toB = nil
+			for _, p := range inB {
+				b.Input(p)
+			}
+			inA := toA
+			toA = nil
+			for _, p := range inA {
+				a.Input(p)
+			}
+			for b.Recv(buf) >= 0 {
+			}
+		}
+	}
+
+	// Send under 15% packet loss across >1s window -> should escalate dupCount to 2.
+	payload := make([]byte, 256)
+	for i := 0; i < 40; i++ {
+		_ = a.Send(payload)
+		step(4)
+	}
+	step(40)
+	if a.DupCount() != 2 {
+		t.Fatalf("expected DupCount=2 under 15%% loss, got %d", a.DupCount())
+	}
+
+	// Drop loss to 0% and send across >1s window -> should recover dupCount to 1.
+	lossPct = 0
+	for i := 0; i < 40; i++ {
+		_ = a.Send(payload)
+		step(4)
+	}
+	step(40)
+	if a.DupCount() != 1 {
+		t.Fatalf("expected DupCount=1 after recovery to 0%% loss, got %d", a.DupCount())
+	}
+}

@@ -309,6 +309,10 @@ func runProbeGo(client *api.Client, session *model.UserSession, args []string) {
 				return false
 			}
 			defer kconn.Close()
+			if kack != nil && kack.Option != nil {
+				fmt.Printf("  %s ack: kcp=%v conv=%#x tcp_over_udp=%v kcp_fully=%v mtu=%d\n",
+					label, kack.Option.KCP, kack.Option.KCPConv, kack.Option.TCPOverUDP, kack.Option.KCPFully, kack.Option.MTU)
+			}
 			_ = kconn.SetDeadline(time.Now().Add(4 * time.Second))
 			req := "GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
 			if _, werr := kconn.Write([]byte(req)); werr != nil {

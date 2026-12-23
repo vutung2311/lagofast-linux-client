@@ -134,6 +134,32 @@ func TestUnwrapTCPConn(t *testing.T) {
 	}
 }
 
+func TestShouldProactiveFailover(t *testing.T) {
+	// No backup link: never triggers even when degraded.
+	if s, trig := shouldProactiveFailover(qyproto.LinkDegraded, 100*time.Millisecond, 10*time.Millisecond, 5, false, 2*time.Minute); trig || s != 0 {
+		t.Fatalf("no-backup got (%d, %v), want (0, false)", s, trig)
+	}
+	// Single RTT spike: streak=1, does not trigger.
+	s, trig := shouldProactiveFailover(qyproto.LinkHealthy, 80*time.Millisecond, 10*time.Millisecond, 0, true, 2*time.Minute)
+	if trig || s != 1 {
+		t.Fatalf("single spike got (%d, %v), want (1, false)", s, trig)
+	}
+	// Three consecutive degraded ticks after cooldown: triggers.
+	s, trig = shouldProactiveFailover(qyproto.LinkHealthy, 80*time.Millisecond, 10*time.Millisecond, 2, true, 2*time.Minute)
+	if !trig || s != 3 {
+		t.Fatalf("3rd degraded tick got (%d, %v), want (3, true)", s, trig)
+	}
+	// Within 60s cooldown: suppressed.
+	s, trig = shouldProactiveFailover(qyproto.LinkDegraded, 80*time.Millisecond, 10*time.Millisecond, 2, true, 20*time.Second)
+	if trig || s != 3 {
+		t.Fatalf("cooldown got (%d, %v), want (3, false)", s, trig)
+	}
+	// Healthy tick resets streak.
+	if s, trig := shouldProactiveFailover(qyproto.LinkHealthy, 15*time.Millisecond, 10*time.Millisecond, 2, true, 2*time.Minute); trig || s != 0 {
+		t.Fatalf("healthy reset got (%d, %v), want (0, false)", s, trig)
+	}
+}
+
 func TestEngineServeTCPConnMock(t *testing.T) {
 	// Mock DataTCP echo relay.
 	dataLn, err := net.Listen("tcp4", "127.0.0.1:0")
