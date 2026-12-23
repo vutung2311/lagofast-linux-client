@@ -93,6 +93,47 @@ func TestEngineStatsZeroValue(t *testing.T) {
 	}
 }
 
+type netConnWrapper struct {
+	net.Conn
+}
+
+func (w netConnWrapper) NetConn() net.Conn { return w.Conn }
+
+func TestUnwrapTCPConn(t *testing.T) {
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if c, aerr := ln.AcceptTCP(); aerr == nil {
+			_ = c.Close()
+		}
+	}()
+	tc, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+	<-done
+
+	if got := unwrapTCPConn(tc); got != tc {
+		t.Fatalf("direct TCPConn unwrap got %v, want %v", got, tc)
+	}
+	if got := unwrapTCPConn(netConnWrapper{Conn: tc}); got != tc {
+		t.Fatalf("wrapped TCPConn unwrap got %v, want %v", got, tc)
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	if got := unwrapTCPConn(c1); got != nil {
+		t.Fatalf("pipe unwrap got %v, want nil", got)
+	}
+}
+
 func TestEngineServeTCPConnMock(t *testing.T) {
 	// Mock DataTCP echo relay.
 	dataLn, err := net.Listen("tcp4", "127.0.0.1:0")

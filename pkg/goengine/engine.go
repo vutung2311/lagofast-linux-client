@@ -129,7 +129,11 @@ func (e *Engine) logf(format string, args ...any) {
 	}
 }
 
-func (e *Engine) buildConnectReq(hops []qyproto.NodeInfo) *qyproto.Connect {
+func (e *Engine) buildConnectReq(hops []qyproto.NodeInfo, linkIdx int) *qyproto.Connect {
+	devSN := e.cfg.DevSN
+	if linkIdx > 0 {
+		devSN = fmt.Sprintf("%s-l%d", devSN, linkIdx)
+	}
 	return &qyproto.Connect{
 		Type:     1,
 		Version:  "1",
@@ -138,7 +142,7 @@ func (e *Engine) buildConnectReq(hops []qyproto.NodeInfo) *qyproto.Connect {
 			Username:        e.cfg.Username,
 			Password:        e.cfg.Password,
 			DevType:         "20",
-			DevSN:           e.cfg.DevSN,
+			DevSN:           devSN,
 			ProductLine:     "lagofast-android",
 			ClientVersion:   "2.2.0.0",
 			ShuntIdentifier: e.cfg.ZoneFlag,
@@ -185,7 +189,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		go func(idx int, t LinkTarget) {
 			dctx, cancel := context.WithTimeout(e.ctx, 8*time.Second)
 			defer cancel()
-			cc, ack, err := qyproto.DialControlTLS(dctx, t.EntryAddr, e.buildConnectReq(t.Hops))
+			cc, ack, err := qyproto.DialControlTLS(dctx, t.EntryAddr, e.buildConnectReq(t.Hops, idx))
 			if err != nil {
 				resCh <- dialResult{idx: idx, err: err}
 				return
@@ -365,14 +369,38 @@ func (e *Engine) dialRelayTCP(ctx context.Context, opt *qyproto.DataOption) (net
 	return nil, lastErr
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+// unwrapTCPConn returns the underlying *net.TCPConn through wrappers like *tls.Conn.
+func unwrapTCPConn(c net.Conn) *net.TCPConn {
+	for c != nil {
+		if tc, ok := c.(*net.TCPConn); ok {
+			return tc
+		}
+		if u, ok := c.(interface{ NetConn() net.Conn }); ok {
+			c = u.NetConn()
+			continue
+		}
+		return nil
+	}
+	return nil
+}
+
 // copyWithQuickAck streams src -> dst while re-arming TCP_QUICKACK after every
-// read on Linux TCP sockets to prevent 40 ms delayed ACKs on either leg.
+// read on Linux TCP sockets (including TLS-wrapped sockets) to prevent 40 ms delayed ACKs.
 func copyWithQuickAck(dst, src net.Conn) error {
-	tc, isTCP := src.(*net.TCPConn)
-	buf := make([]byte, 32*1024)
+	tc := unwrapTCPConn(src)
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	buf := *bp
 	for {
 		nr, rerr := src.Read(buf)
-		if isTCP {
+		if tc != nil {
 			SetTCPQuickAck(tc)
 		}
 		if nr > 0 {
@@ -425,7 +453,7 @@ func (e *Engine) ServeTCPConn(ctx context.Context, clientConn net.Conn, origDstI
 	}
 	defer relayConn.Close()
 
-	if tc, ok := relayConn.(*net.TCPConn); ok {
+	if tc := unwrapTCPConn(relayConn); tc != nil {
 		_ = tc.SetNoDelay(true)
 		SetTCPQuickAck(tc)
 	}

@@ -189,9 +189,9 @@ func TestPickLinksSkipsSharedExitOrIntermediateHop(t *testing.T) {
 		t.Fatalf("expected disjoint backup 43.156.239.188 (skipping colliding 43.159.57.137), got %+v", got)
 	}
 
-	gotOnlyPrimary := PickLinks([]MultiHopNode{primary}, []MultiHopNode{collidingBackup})
-	if len(gotOnlyPrimary) != 1 || gotOnlyPrimary[0].PublicIP != "43.134.237.135" {
-		t.Fatalf("expected colliding backup to be dropped when no disjoint backup exists, got %+v", gotOnlyPrimary)
+	gotFallback := PickLinks([]MultiHopNode{primary}, []MultiHopNode{collidingBackup})
+	if len(gotFallback) != 2 || gotFallback[0].PublicIP != "43.134.237.135" || gotFallback[1].PublicIP != "43.159.57.137" {
+		t.Fatalf("expected distinct-entry backup 43.159.57.137 when no disjoint backup exists, got %+v", gotFallback)
 	}
 }
 

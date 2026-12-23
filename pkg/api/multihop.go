@@ -426,8 +426,10 @@ func pathsSharePublicHop(a, b MultiHopNode) bool {
 	return false
 }
 
-// PickLinks chooses the main path and, when available, the lowest-latency
-// public-hop-disjoint backup path across replicas and main[1:] within maxBackupDeltaMs.
+// PickLinks chooses the main path and, when available, a backup path within
+// maxBackupDeltaMs. It prefers a fully public-hop-disjoint candidate first, and
+// falls back to the lowest-latency distinct-entry candidate (safe in pure-Go
+// MultiLinkPool where each link uses an independent ConnectID).
 func PickLinks(main, replicas []MultiHopNode) []MultiHopNode {
 	if len(main) == 0 {
 		return nil
@@ -436,24 +438,39 @@ func PickLinks(main, replicas []MultiHopNode) []MultiHopNode {
 	primaryEff := effectivePathDelay(primary)
 	picked := []MultiHopNode{primary}
 
-	var bestBackup MultiHopNode
-	var bestEff float64
-	found := false
+	var (
+		bestDisjoint    MultiHopNode
+		bestDisjointEff float64
+		foundDisjoint   bool
+
+		bestDistinct    MultiHopNode
+		bestDistinctEff float64
+		foundDistinct   bool
+	)
 
 	// Check replicas before main[1:] so ties break in favor of replica diversity.
 	for _, cand := range append(append([]MultiHopNode(nil), replicas...), main[1:]...) {
-		if cand.PublicIP == "" || pathsSharePublicHop(primary, cand) {
+		if cand.PublicIP == "" || cand.PublicIP == primary.PublicIP {
 			continue
 		}
 		eff := effectivePathDelay(cand)
-		if !found || eff < bestEff {
-			bestBackup = cand
-			bestEff = eff
-			found = true
+		if !pathsSharePublicHop(primary, cand) {
+			if !foundDisjoint || eff < bestDisjointEff {
+				bestDisjoint = cand
+				bestDisjointEff = eff
+				foundDisjoint = true
+			}
+		}
+		if !foundDistinct || eff < bestDistinctEff {
+			bestDistinct = cand
+			bestDistinctEff = eff
+			foundDistinct = true
 		}
 	}
-	if found && bestEff <= primaryEff+maxBackupDeltaMs {
-		picked = append(picked, bestBackup)
+	if foundDisjoint && bestDisjointEff <= primaryEff+maxBackupDeltaMs {
+		picked = append(picked, bestDisjoint)
+	} else if foundDistinct && bestDistinctEff <= primaryEff+maxBackupDeltaMs {
+		picked = append(picked, bestDistinct)
 	}
 	return picked
 }
