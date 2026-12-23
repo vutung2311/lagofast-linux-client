@@ -531,15 +531,16 @@ func (e *Engine) udpReplyLoop(key udpClientKey, clientAddr *net.UDPAddr, sess *q
 		e.activeUDP.Add(-1)
 		_ = sess.Close()
 	}()
+	const udpSessionIdleTTL = 30 * time.Second
 	buf := make([]byte, 2048)
 	for {
-		_ = sess.SetReadDeadline(time.Now().Add(60 * time.Second))
+		_ = sess.SetReadDeadline(time.Now().Add(udpSessionIdleTTL))
 		srcIP, srcPort, payload, err := sess.Recv(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				e.mu.RLock()
 				entry := e.udpMap[key]
-				idle := entry == nil || time.Now().UnixNano()-entry.lastUsed.Load() >= int64(60*time.Second)
+				idle := entry == nil || time.Now().UnixNano()-entry.lastUsed.Load() >= int64(udpSessionIdleTTL)
 				e.mu.RUnlock()
 				if idle {
 					return
