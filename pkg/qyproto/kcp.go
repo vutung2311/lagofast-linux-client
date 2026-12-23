@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"net"
 	"sync"
 	"time"
@@ -19,7 +20,8 @@ const (
 	kcpCmdWask uint8 = 83
 	kcpCmdWins uint8 = 84
 
-	kcpOverhead = 24
+	// QyProxy 2.6.3 ikcp wire header is 26 bytes: conv(4) + stream_id(2) + cmd(1) + frg(1) + wnd(2) + ts(4) + sn(4) + una(4) + len(4).
+	kcpOverhead = 26
 
 	kcpRTOMin    = 100
 	kcpRTONoDly  = 30
@@ -40,6 +42,7 @@ const (
 
 type kcpSegment struct {
 	conv     uint32
+	streamID uint16
 	cmd      uint8
 	frg      uint8
 	wnd      uint16
@@ -55,13 +58,14 @@ type kcpSegment struct {
 
 func (s *kcpSegment) encode(dst []byte) []byte {
 	binary.LittleEndian.PutUint32(dst[0:4], s.conv)
-	dst[4] = s.cmd
-	dst[5] = s.frg
-	binary.LittleEndian.PutUint16(dst[6:8], s.wnd)
-	binary.LittleEndian.PutUint32(dst[8:12], s.ts)
-	binary.LittleEndian.PutUint32(dst[12:16], s.sn)
-	binary.LittleEndian.PutUint32(dst[16:20], s.una)
-	binary.LittleEndian.PutUint32(dst[20:24], uint32(len(s.data)))
+	binary.LittleEndian.PutUint16(dst[4:6], s.streamID)
+	dst[6] = s.cmd
+	dst[7] = s.frg
+	binary.LittleEndian.PutUint16(dst[8:10], s.wnd)
+	binary.LittleEndian.PutUint32(dst[10:14], s.ts)
+	binary.LittleEndian.PutUint32(dst[14:18], s.sn)
+	binary.LittleEndian.PutUint32(dst[18:22], s.una)
+	binary.LittleEndian.PutUint32(dst[22:26], uint32(len(s.data)))
 	return dst[kcpOverhead:]
 }
 
@@ -73,8 +77,9 @@ type kcpAckItem struct {
 // KCP implements an ikcp-compatible ARQ state machine with zero external dependencies.
 // Callers must serialize access if invoking methods from multiple goroutines.
 type KCP struct {
-	conv   uint32
-	mtu    uint32
+	conv     uint32
+	streamID uint16
+	mtu      uint32
 	mss    uint32
 	state  uint32
 	output func([]byte)
@@ -447,13 +452,19 @@ func (k *KCP) Input(data []byte) int {
 		if conv != k.conv {
 			return -1
 		}
-		cmd := data[4]
-		frg := data[5]
-		wnd := binary.LittleEndian.Uint16(data[6:8])
-		ts := binary.LittleEndian.Uint32(data[8:12])
-		sn := binary.LittleEndian.Uint32(data[12:16])
-		una := binary.LittleEndian.Uint32(data[16:20])
-		length := binary.LittleEndian.Uint32(data[20:24])
+		streamID := binary.LittleEndian.Uint16(data[4:6])
+		if k.streamID == 0 && streamID != 0 {
+			k.streamID = streamID
+		} else if k.streamID != streamID {
+			return -1
+		}
+		cmd := data[6]
+		frg := data[7]
+		wnd := binary.LittleEndian.Uint16(data[8:10])
+		ts := binary.LittleEndian.Uint32(data[10:14])
+		sn := binary.LittleEndian.Uint32(data[14:18])
+		una := binary.LittleEndian.Uint32(data[18:22])
+		length := binary.LittleEndian.Uint32(data[22:26])
 		data = data[kcpOverhead:]
 		if uint32(len(data)) < length {
 			return -2
@@ -488,8 +499,9 @@ func (k *KCP) Input(data []byte) int {
 					payload := make([]byte, length)
 					copy(payload, data[:length])
 					k.parseData(kcpSegment{
-						conv: conv,
-						cmd:  cmd,
+						conv:     conv,
+						streamID: streamID,
+						cmd:      cmd,
 						frg:  frg,
 						wnd:  wnd,
 						ts:   ts,
@@ -624,12 +636,13 @@ func (k *KCP) Flush() {
 	// Flush pending ACKs.
 	for _, ack := range k.ackList {
 		writeSeg(kcpSegment{
-			conv: k.conv,
-			cmd:  kcpCmdAck,
-			wnd:  wnd,
-			ts:   ack.ts,
-			sn:   ack.sn,
-			una:  una,
+			conv:     k.conv,
+			streamID: k.streamID,
+			cmd:      kcpCmdAck,
+			wnd:      wnd,
+			ts:       ack.ts,
+			sn:       ack.sn,
+			una:      una,
 		})
 	}
 	k.ackList = k.ackList[:0]
@@ -656,10 +669,10 @@ func (k *KCP) Flush() {
 	}
 
 	if k.probe&kcpAskSend != 0 {
-		writeSeg(kcpSegment{conv: k.conv, cmd: kcpCmdWask, wnd: wnd, una: una})
+		writeSeg(kcpSegment{conv: k.conv, streamID: k.streamID, cmd: kcpCmdWask, wnd: wnd, una: una})
 	}
 	if k.probe&kcpAskTell != 0 {
-		writeSeg(kcpSegment{conv: k.conv, cmd: kcpCmdWins, wnd: wnd, una: una})
+		writeSeg(kcpSegment{conv: k.conv, streamID: k.streamID, cmd: kcpCmdWins, wnd: wnd, una: una})
 	}
 	k.probe = 0
 
@@ -676,6 +689,7 @@ func (k *KCP) Flush() {
 			break
 		}
 		seg.conv = k.conv
+		seg.streamID = k.streamID
 		seg.cmd = kcpCmdPush
 		seg.wnd = wnd
 		seg.ts = current
@@ -851,7 +865,9 @@ func DialDataKCP(ctx context.Context, addr string, opt *DataOption) (*KCPConn, *
 		readCh: make(chan struct{}, 1),
 		done:   make(chan struct{}),
 	}
-	c.kcp = NewKCP(conv, func(pkt []byte) {
+	// libproxy.so 2.6.3 (0x4929a4: rev w1, w8) passes the 32-bit byte-swapped
+	// DataOption.KCPConv into ikcp_create.
+	c.kcp = NewKCP(bits.ReverseBytes32(conv), func(pkt []byte) {
 		_, _ = udp.WriteRaw(pkt)
 	})
 	c.kcp.NoDelay(1, 10, 2, 1)
