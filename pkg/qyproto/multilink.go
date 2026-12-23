@@ -61,6 +61,7 @@ type LinkSession struct {
 	hasWorkingTCP  bool
 	workingUDPPort uint32
 	closed         bool
+	logf           func(string, ...any)
 
 	done chan struct{}
 	once sync.Once
@@ -198,11 +199,25 @@ func (ls *LinkSession) PreferredUDPPorts() []uint32 {
 	return append(first, rest...)
 }
 
+// SetLogger configures an optional logger for control-channel read errors.
+func (ls *LinkSession) SetLogger(fn func(string, ...any)) {
+	ls.mu.Lock()
+	ls.logf = fn
+	ls.mu.Unlock()
+}
+
 func (ls *LinkSession) readLoop() {
 	defer ls.wg.Done()
 	for {
 		msgType, _, err := ls.client.ReadFrame()
 		if err != nil {
+			ls.mu.Lock()
+			closed := ls.closed
+			logf := ls.logf
+			ls.mu.Unlock()
+			if !closed && logf != nil {
+				logf("[QyProto] control readLoop %s error: %v\n", ls.entryAddr, err)
+			}
 			ls.markDown()
 			return
 		}
@@ -223,6 +238,15 @@ func (ls *LinkSession) readLoop() {
 
 func (ls *LinkSession) heartbeatLoop() {
 	defer ls.wg.Done()
+	// Warm RTT right away instead of waiting a full heartbeat interval.
+	initTimer := time.NewTimer(1 * time.Second)
+	select {
+	case <-ls.done:
+		initTimer.Stop()
+		return
+	case <-initTimer.C:
+		ls.SendHeartbeatNow()
+	}
 	ticker := time.NewTicker(ls.hbInterval)
 	defer ticker.Stop()
 	for {

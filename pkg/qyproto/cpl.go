@@ -128,7 +128,7 @@ func ReadCPLFrame(r io.Reader) (msgType byte, payload []byte, err error) {
 	if hdr[0] != CPLMagic0 || hdr[1] != CPLMagic1 {
 		return 0, nil, fmt.Errorf("%w: %02x %02x", ErrBadCPLMagic, hdr[0], hdr[1])
 	}
-	if hdr[3] != CPLVersion {
+	if hdr[3] == 0 || hdr[3] > CPLVersion {
 		return 0, nil, fmt.Errorf("%w: %d", ErrBadCPLVersion, hdr[3])
 	}
 	length := int(binary.BigEndian.Uint16(hdr[4:6]))

@@ -90,8 +90,18 @@ func TestCPLFrameRoundTripAndErrors(t *testing.T) {
 		t.Fatalf("expected ErrBadCPLMagic, got %v", err)
 	}
 
+	// Unencrypted CPL v1/v2 control frames (e.g. HeartbeatAck) must be accepted cleanly.
+	hbV1 := []byte{0xBC, 0xB0, CPLMsgHeartbeatAck, 0x01, 0x00, 0x00}
+	if t1, p1, err := ReadCPLFrame(bytes.NewReader(hbV1)); err != nil || t1 != CPLMsgHeartbeatAck || len(p1) != 0 {
+		t.Fatalf("v1 heartbeat ack read = (%d, %x, %v)", t1, p1, err)
+	}
+	v1Plain := []byte{0xBC, 0xB0, CPLMsgPush, 0x02, 0x00, 0x03, 'a', 'b', 'c'}
+	if t2, p2, err := ReadCPLFrame(bytes.NewReader(v1Plain)); err != nil || t2 != CPLMsgPush || string(p2) != "abc" {
+		t.Fatalf("v2 plain frame read = (%d, %q, %v)", t2, p2, err)
+	}
+
 	badVer := append([]byte(nil), frame...)
-	badVer[3] = 0x02
+	badVer[3] = 0x09
 	if _, _, err := ReadCPLFrame(bytes.NewReader(badVer)); !errors.Is(err, ErrBadCPLVersion) {
 		t.Fatalf("expected ErrBadCPLVersion, got %v", err)
 	}

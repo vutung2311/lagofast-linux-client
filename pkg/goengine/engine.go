@@ -147,7 +147,9 @@ func (e *Engine) Start(ctx context.Context) error {
 				resCh <- dialResult{idx: idx, err: err}
 				return
 			}
-			resCh <- dialResult{idx: idx, ls: qyproto.NewLinkSession(t.EntryAddr, cc, ack)}
+			ls := qyproto.NewLinkSession(t.EntryAddr, cc, ack)
+			ls.SetLogger(e.logf)
+			resCh <- dialResult{idx: idx, ls: ls}
 		}(i, target)
 	}
 
