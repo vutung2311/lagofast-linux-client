@@ -148,6 +148,21 @@ func (s *UDPSession) Send(dstIP net.IP, dstPort uint16, payload []byte) error {
 	return err
 }
 
+// SendInPlace writes the 7-byte HopTunnelUdp IPv4 header directly into buf[0:7]
+// ahead of payloadLen bytes already stored at buf[UDPHeaderSize:], then sends
+// buf[:UDPHeaderSize+payloadLen] with zero heap allocations and zero payload copy.
+func (s *UDPSession) SendInPlace(dstIP4 [4]byte, dstPort uint16, buf []byte, payloadLen int) error {
+	total := UDPHeaderSize + payloadLen
+	if payloadLen < 0 || len(buf) < total {
+		return fmt.Errorf("%w: buffer too small (%d < %d)", ErrBadUDPHeader, len(buf), total)
+	}
+	buf[0] = UDPTagIPv4
+	binary.BigEndian.PutUint16(buf[1:3], dstPort)
+	copy(buf[3:7], dstIP4[:])
+	_, err := s.conn.Write(buf[:total])
+	return err
+}
+
 // Recv reads one UDP datagram, validates and strips the 7-byte HopTunnelUdp header.
 func (s *UDPSession) Recv(buf []byte) (dstIP net.IP, dstPort uint16, payload []byte, err error) {
 	n, err := s.conn.Read(buf)
@@ -189,5 +204,8 @@ func (s *UDPSession) RemoteAddr() net.Addr {
 
 // Close closes the underlying UDP socket.
 func (s *UDPSession) Close() error {
+	if s == nil || s.conn == nil {
+		return nil
+	}
 	return s.conn.Close()
 }

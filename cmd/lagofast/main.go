@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"syscall"
@@ -63,6 +64,10 @@ func printUsage() {
 }
 
 func main() {
+	debug.SetGCPercent(400)
+	debug.SetMemoryLimit(64 << 20)
+	_ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, -10)
+
 	if len(os.Args) < 2 {
 		printUsage()
 		return

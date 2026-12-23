@@ -285,5 +285,46 @@ func runProbeGo(client *api.Client, session *model.UserSession, args []string) {
 				}
 			}
 		}
+
+		fmt.Printf("Probing pure-Go KCP-over-UDP HTTP -> %s (dst 1.1.1.1:80, area=%s)...\n", udpAddr, zoneFlag)
+		probeKCPHTTP := func(label string, tcpOverUDP bool) bool {
+			kctx, kcancel := context.WithTimeout(context.Background(), 4*time.Second)
+			kconn, kack, kerr := qyproto.DialDataKCP(kctx, udpAddr, &qyproto.DataOption{
+				ConnectID:  ack.ConnectID,
+				Token:      ack.ConfigInfo.DataToken,
+				SrcIP:      "10.10.10.2",
+				SrcPort:    45679,
+				DstIP:      "1.1.1.1",
+				DstPort:    80,
+				MTU:        ack.ConfigInfo.MTU,
+				Area:       zoneFlag,
+				TCPOverUDP: tcpOverUDP,
+			})
+			kcancel()
+			if kerr != nil {
+				fmt.Printf("  %s dial failed: %v\n", label, kerr)
+				if kack != nil {
+					fmt.Printf("    ack: err=%v opt=%+v\n", kack.Error, kack.Option)
+				}
+				return false
+			}
+			defer kconn.Close()
+			_ = kconn.SetDeadline(time.Now().Add(4 * time.Second))
+			req := "GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
+			if _, werr := kconn.Write([]byte(req)); werr != nil {
+				fmt.Printf("  %s write failed: %v\n", label, werr)
+				return false
+			}
+			line, rerr := bufio.NewReader(kconn).ReadString('\n')
+			if rerr != nil {
+				fmt.Printf("  %s read failed: %v\n", label, rerr)
+				return false
+			}
+			fmt.Printf("  %s_SUCCESS: %s\n", label, strings.TrimSpace(line))
+			return true
+		}
+		if !probeKCPHTTP("KCP_HTTP", false) {
+			probeKCPHTTP("KCP_TCPOVERUDP_HTTP", true)
+		}
 	}
 }

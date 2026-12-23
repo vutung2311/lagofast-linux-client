@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -20,8 +21,23 @@ const (
 	ipRecvOrigDst    = 20 // linux/in.h IP_RECVORIGDSTADDR
 	ipOrigDstAddr    = 20 // linux/in.h IP_ORIGDSTADDR
 	tcpQuickAckOpt   = 12 // linux/tcp.h TCP_QUICKACK
+	soBusyPoll       = 46 // linux/socket.h SO_BUSY_POLL
+	udpMinRcvBuf     = 2 * 1024 * 1024
+	udpMinSndBuf     = 1 * 1024 * 1024
 	sockaddrInLength = 16
 )
+
+func tuneTransparentUDPSocketFD(fd int) {
+	if cur, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil && cur < udpMinRcvBuf {
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, udpMinRcvBuf)
+	}
+	if cur, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF); err == nil && cur < udpMinSndBuf {
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, udpMinSndBuf)
+	}
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_PRIORITY, 6)
+	_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TOS, 0xb8)
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, soBusyPoll, 50)
+}
 
 // OriginalDstTCP reads the pre-NAT IPv4 destination (ip, port) of a redirected
 // kernel TCP connection via SO_ORIGINAL_DST.
@@ -93,6 +109,7 @@ func ListenUDPTransparent(addr string) (*net.UDPConn, error) {
 					ctrlErr = err
 					return
 				}
+				tuneTransparentUDPSocketFD(int(fd))
 			}); err != nil {
 				return err
 			}
@@ -111,24 +128,45 @@ func ListenUDPTransparent(addr string) (*net.UDPConn, error) {
 	return uc, nil
 }
 
+// ParseOrigDstCmsg4 extracts the original IPv4 destination ([4]byte, port) from
+// an IP_RECVORIGDSTADDR ancillary control message buffer with zero allocations.
+func ParseOrigDstCmsg4(oob []byte) ([4]byte, uint16, error) {
+	var zero [4]byte
+	hdrSize := int(syscall.SizeofCmsghdr)
+	align := int(unsafe.Sizeof(uintptr(0)))
+	for off := 0; off+hdrSize <= len(oob); {
+		hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[off]))
+		cmsgLen := int(hdr.Len)
+		if cmsgLen < hdrSize || off+cmsgLen > len(oob) {
+			break
+		}
+		if hdr.Level == syscall.IPPROTO_IP && hdr.Type == ipOrigDstAddr {
+			data := oob[off+hdrSize : off+cmsgLen]
+			if len(data) < 8 {
+				return zero, 0, fmt.Errorf("goengine: short IP_ORIGDSTADDR payload (%d bytes)", len(data))
+			}
+			var ip4 [4]byte
+			copy(ip4[:], data[4:8])
+			port := binary.BigEndian.Uint16(data[2:4])
+			return ip4, port, nil
+		}
+		step := (cmsgLen + align - 1) &^ (align - 1)
+		if step <= 0 {
+			break
+		}
+		off += step
+	}
+	return zero, 0, errors.New("goengine: IP_ORIGDSTADDR control message not found")
+}
+
 // ParseOrigDstCmsg extracts the original IPv4 destination (ip, port) from an
 // IP_RECVORIGDSTADDR ancillary control message buffer.
 func ParseOrigDstCmsg(oob []byte) (net.IP, uint16, error) {
-	msgs, err := syscall.ParseSocketControlMessage(oob)
+	ip4, port, err := ParseOrigDstCmsg4(oob)
 	if err != nil {
 		return nil, 0, err
 	}
-	for _, m := range msgs {
-		if m.Header.Level == syscall.IPPROTO_IP && m.Header.Type == ipOrigDstAddr {
-			if len(m.Data) < 8 {
-				return nil, 0, fmt.Errorf("goengine: short IP_ORIGDSTADDR payload (%d bytes)", len(m.Data))
-			}
-			port := binary.BigEndian.Uint16(m.Data[2:4])
-			ip := net.IPv4(m.Data[4], m.Data[5], m.Data[6], m.Data[7])
-			return ip, port, nil
-		}
-	}
-	return nil, 0, errors.New("goengine: IP_ORIGDSTADDR control message not found")
+	return net.IPv4(ip4[0], ip4[1], ip4[2], ip4[3]), port, nil
 }
 
 const (
@@ -140,13 +178,13 @@ type udpReplyKey [6]byte
 
 type udpReplyEntry struct {
 	fd       int
-	lastUsed time.Time
+	lastUsed atomic.Int64 // unix nanos
 }
 
 // UDPReplyPool caches IP_TRANSPARENT UDP sockets keyed by spoofed source
 // IPv4:port so high-PPS reply paths avoid socket/bind/close syscalls per packet.
 type UDPReplyPool struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	entries map[udpReplyKey]*udpReplyEntry
 	closed  bool
 }
@@ -174,6 +212,7 @@ func openTransparentUDPSocket(src4 net.IP, srcPort uint16, bypassMark int) (int,
 			return -1, err
 		}
 	}
+	tuneTransparentUDPSocketFD(fd)
 	saSrc := &syscall.SockaddrInet4{Port: int(srcPort)}
 	copy(saSrc.Addr[:], src4)
 	if err := syscall.Bind(fd, saSrc); err != nil {
@@ -201,15 +240,38 @@ func (p *UDPReplyPool) SendFrom(srcIP net.IP, srcPort uint16, dst *net.UDPAddr, 
 	saDst := &syscall.SockaddrInet4{Port: dst.Port}
 	copy(saDst.Addr[:], dst4)
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	nowNano := time.Now().UnixNano()
+	// Fast path: concurrent cache hits only take RLock.
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
+		return net.ErrClosed
+	}
+	if entry, ok := p.entries[key]; ok {
+		err := syscall.Sendto(entry.fd, payload, 0, saDst)
+		entry.lastUsed.Store(nowNano)
+		p.mu.RUnlock()
+		if err == nil {
+			return nil
+		}
+		// Fall through to write lock to evict broken fd and reopen.
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if cur, ok := p.entries[key]; ok && cur == entry {
+			_ = syscall.Close(cur.fd)
+			delete(p.entries, key)
+		}
+	} else {
+		p.mu.RUnlock()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+	}
+
 	if p.closed {
 		return net.ErrClosed
 	}
-
-	now := time.Now()
 	if entry, ok := p.entries[key]; ok {
-		entry.lastUsed = now
+		entry.lastUsed.Store(nowNano)
 		if err := syscall.Sendto(entry.fd, payload, 0, saDst); err == nil {
 			return nil
 		}
@@ -219,18 +281,20 @@ func (p *UDPReplyPool) SendFrom(srcIP net.IP, srcPort uint16, dst *net.UDPAddr, 
 
 	// Evict stale or oldest entries when at capacity.
 	if len(p.entries) >= udpReplyMaxEntries {
+		ttlNano := int64(udpReplyIdleTTL)
 		var oldestKey udpReplyKey
-		var oldestTime time.Time
+		var oldestNano int64
 		hasOldest := false
 		for k, e := range p.entries {
-			if now.Sub(e.lastUsed) >= udpReplyIdleTTL {
+			lu := e.lastUsed.Load()
+			if nowNano-lu >= ttlNano {
 				_ = syscall.Close(e.fd)
 				delete(p.entries, k)
 				continue
 			}
-			if !hasOldest || e.lastUsed.Before(oldestTime) {
+			if !hasOldest || lu < oldestNano {
 				oldestKey = k
-				oldestTime = e.lastUsed
+				oldestNano = lu
 				hasOldest = true
 			}
 		}
@@ -248,7 +312,9 @@ func (p *UDPReplyPool) SendFrom(srcIP net.IP, srcPort uint16, dst *net.UDPAddr, 
 		_ = syscall.Close(fd)
 		return err
 	}
-	p.entries[key] = &udpReplyEntry{fd: fd, lastUsed: now}
+	entry := &udpReplyEntry{fd: fd}
+	entry.lastUsed.Store(nowNano)
+	p.entries[key] = entry
 	return nil
 }
 

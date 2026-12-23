@@ -439,7 +439,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	if nodeIP != "" {
 		nodeName = "Configured-Node"
 		logf("[LagoFast] Using configured relay node: %s\n", nodeIP)
-	} else if mhPlan != nil && len(mhPlan.Links) > 0 {
+	} else if mhPlan != nil && len(mhPlan.Links) > 1 {
 		logf("[LagoFast] Multi-hop active (%d links); skipping single-relay UDP benchmark\n", len(mhPlan.Links))
 		if candidateErr == nil && len(candidateNodes) > 0 {
 			nodeIP = candidateNodes[0].NodeIP
@@ -447,6 +447,9 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 			nodeName = candidateNodes[0].NodeName
 		}
 	} else {
+		if mhPlan != nil && len(mhPlan.Links) == 1 {
+			logf("[LagoFast] Multi-hop returned 1 link; also benchmarking single-relay nodes for comparison & failover\n")
+		}
 		var bestNode *model.NodeItem
 		var nodeErr error
 		if zoneID > 0 {
@@ -713,6 +716,38 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 				BackupTCPPorts: []uint32{uint32(nodePort)},
 			}},
 		}}
+	} else if nodeIP != "" && nodePort > 0 && nodeRTT > 0 {
+		singleAddr := net.JoinHostPort(nodeIP, strconv.Itoa(nodePort))
+		alreadyIn := false
+		for _, t := range targets {
+			if h, _, err := net.SplitHostPort(t.EntryAddr); err == nil && h == nodeIP {
+				alreadyIn = true
+				break
+			}
+		}
+		if !alreadyIn {
+			singleTarget := goengine.LinkTarget{
+				EntryAddr: singleAddr,
+				Hops: []qyproto.NodeInfo{{
+					IP:             nodeIP,
+					Port:           uint32(nodePort),
+					Protocol:       1,
+					Index:          1,
+					BackupTCPPorts: []uint32{uint32(nodePort)},
+				}},
+			}
+			mhDelayMs := 0.0
+			if mhPlan != nil && len(mhPlan.Chosen) > 0 {
+				mhDelayMs = mhPlan.Chosen[0].Delay
+			}
+			if mhDelayMs > 0 && float64(nodeRTT.Microseconds())/1000.0 < mhDelayMs {
+				logf("[LagoFast] Adding faster single-hop relay %s (%v) ahead of multi-hop (%.1fms)\n", singleAddr, nodeRTT, mhDelayMs)
+				targets = append([]goengine.LinkTarget{singleTarget}, targets...)
+			} else {
+				logf("[LagoFast] Adding single-hop relay %s (%v) as backup link\n", singleAddr, nodeRTT)
+				targets = append(targets, singleTarget)
+			}
+		}
 	}
 
 	if opts.OnEngineStarting != nil {
@@ -762,7 +797,10 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		GameID:       strconv.Itoa(opts.GameID),
 		ZoneFlag:     zoneFlag,
 		BypassMark:   bypassMark,
-		UseKCPForTCP: tcpMPMode == tunnel.TCPMultipathKCP,
+		// Live probe-go verified LagoFast's UDP relay ports return DataAck but
+		// drop TCP payload over KCP (both KCP and KCP+TCPOverUDP time out with
+		// 0 bytes), so TCP flows must use DialDataTCP/DialDataTLS directly.
+		UseKCPForTCP: false,
 		CgroupPath:   scope.Path,
 		CIDRs:        combinedCIDRs,
 		ExcludeIPs:   excludeIPs,
@@ -773,6 +811,11 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 				st.TunnelDelayMs = int(rttMs + 0.5)
 				if activeLink != "" {
 					st.NodeIP = activeLink
+				}
+				if active.goEngine != nil {
+					stats := active.goEngine.Stats()
+					st.TCPSessions = stats.ActiveTCP
+					st.UDPSessions = stats.ActiveUDP
 				}
 			})
 		},

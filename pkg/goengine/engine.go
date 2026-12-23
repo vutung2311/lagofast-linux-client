@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lagofast/lagofast-vpn/pkg/qyproto"
@@ -39,9 +40,32 @@ type Config struct {
 	Logf         func(format string, args ...any)
 }
 
+type udpClientKey [6]byte
+
+func makeUDPClientKey(addr *net.UDPAddr) (udpClientKey, bool) {
+	var key udpClientKey
+	if addr == nil {
+		return key, false
+	}
+	ip4 := addr.IP.To4()
+	if ip4 == nil {
+		return key, false
+	}
+	copy(key[0:4], ip4)
+	key[4] = byte(addr.Port >> 8)
+	key[5] = byte(addr.Port)
+	return key, true
+}
+
 type udpClientEntry struct {
 	sess     *qyproto.UDPSession
-	lastUsed time.Time
+	lastUsed atomic.Int64 // unix nanos
+}
+
+// Stats reports live active session counts inside the pure-Go engine.
+type Stats struct {
+	ActiveTCP int
+	ActiveUDP int
 }
 
 // Engine runs a pure-Go QyProxy transparent proxy using Linux nftables
@@ -54,10 +78,12 @@ type Engine struct {
 	udpReplies *UDPReplyPool
 	redirector *Redirector
 
-	mu      sync.Mutex
-	udpMap  map[string]*udpClientEntry
-	started bool
-	closed  bool
+	mu        sync.RWMutex
+	udpMap    map[udpClientKey]*udpClientEntry
+	started   bool
+	closed    bool
+	activeTCP atomic.Int32
+	activeUDP atomic.Int32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -76,7 +102,24 @@ func New(cfg Config) *Engine {
 	return &Engine{
 		cfg:        cfg,
 		udpReplies: NewUDPReplyPool(),
-		udpMap:     make(map[string]*udpClientEntry),
+		udpMap:     make(map[udpClientKey]*udpClientEntry),
+	}
+}
+
+// Stats returns live counts of active TCP and UDP relay sessions.
+func (e *Engine) Stats() Stats {
+	if e == nil {
+		return Stats{}
+	}
+	return Stats{
+		ActiveTCP: int(e.activeTCP.Load()),
+		ActiveUDP: int(e.activeUDP.Load()),
+	}
+}
+
+func (e *Engine) recoverPanic(where string) {
+	if r := recover(); r != nil {
+		e.logf("[GoEngine] recovered panic in %s: %v\n", where, r)
 	}
 }
 
@@ -234,6 +277,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 func (e *Engine) acceptTCPLoop() {
 	defer e.wg.Done()
+	defer e.recoverPanic("acceptTCPLoop")
 	for {
 		conn, err := e.tcpLn.AcceptTCP()
 		if err != nil {
@@ -307,6 +351,7 @@ func (e *Engine) dialRelayTCP(ctx context.Context, opt *qyproto.DataOption) (net
 			// Drain and close the losing leg asynchronously so it never leaks an fd.
 			if i == 0 {
 				go func() {
+					defer e.recoverPanic("dialRelayTCP.closer")
 					other := <-resCh
 					if other.conn != nil {
 						_ = other.conn.Close()
@@ -351,6 +396,9 @@ func copyWithQuickAck(dst, src net.Conn) error {
 // ServeTCPConn tunnels an accepted TCP connection to origDstIP:origDstPort
 // through the engine's MultiLinkPool (racing KCP and TCP when UseKCPForTCP is true).
 func (e *Engine) ServeTCPConn(ctx context.Context, clientConn net.Conn, origDstIP net.IP, origDstPort uint16) error {
+	defer e.recoverPanic("ServeTCPConn")
+	e.activeTCP.Add(1)
+	defer e.activeTCP.Add(-1)
 	defer clientConn.Close()
 	if e.pool == nil {
 		return errors.New("goengine: pool not initialized")
@@ -394,10 +442,11 @@ func (e *Engine) ServeTCPConn(ctx context.Context, clientConn net.Conn, origDstI
 
 func (e *Engine) udpLoop() {
 	defer e.wg.Done()
-	buf := make([]byte, 2048)
+	defer e.recoverPanic("udpLoop")
+	buf := make([]byte, qyproto.UDPHeaderSize+2048)
 	oob := make([]byte, 256)
 	for {
-		n, oobn, _, raddr, err := e.udpConn.ReadMsgUDP(buf, oob)
+		n, oobn, _, raddr, err := e.udpConn.ReadMsgUDP(buf[qyproto.UDPHeaderSize:], oob)
 		if err != nil {
 			select {
 			case <-e.ctx.Done():
@@ -406,7 +455,7 @@ func (e *Engine) udpLoop() {
 				continue
 			}
 		}
-		dstIP, dstPort, oerr := ParseOrigDstCmsg(oob[:oobn])
+		dstIP4, dstPort, oerr := ParseOrigDstCmsg4(oob[:oobn])
 		if oerr != nil {
 			continue
 		}
@@ -414,23 +463,27 @@ func (e *Engine) udpLoop() {
 		if err != nil {
 			continue
 		}
-		_ = sess.Send(dstIP, dstPort, buf[:n])
+		_ = sess.SendInPlace(dstIP4, dstPort, buf, n)
 	}
 }
 
 func (e *Engine) getOrCreateUDPSession(clientAddr *net.UDPAddr) (*qyproto.UDPSession, error) {
-	key := clientAddr.String()
-	e.mu.Lock()
+	key, ok := makeUDPClientKey(clientAddr)
+	if !ok {
+		return nil, qyproto.ErrNotIPv4
+	}
+	nowNano := time.Now().UnixNano()
+	e.mu.RLock()
 	if e.closed {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return nil, net.ErrClosed
 	}
-	if entry, ok := e.udpMap[key]; ok {
-		entry.lastUsed = time.Now()
-		e.mu.Unlock()
+	if entry, found := e.udpMap[key]; found {
+		entry.lastUsed.Store(nowNano)
+		e.mu.RUnlock()
 		return entry.sess, nil
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	dctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 	defer cancel()
@@ -449,13 +502,16 @@ func (e *Engine) getOrCreateUDPSession(clientAddr *net.UDPAddr) (*qyproto.UDPSes
 		_ = sess.Close()
 		return nil, net.ErrClosed
 	}
-	if existing, ok := e.udpMap[key]; ok {
-		existing.lastUsed = time.Now()
+	if existing, found := e.udpMap[key]; found {
+		existing.lastUsed.Store(nowNano)
 		e.mu.Unlock()
 		_ = sess.Close()
 		return existing.sess, nil
 	}
-	e.udpMap[key] = &udpClientEntry{sess: sess, lastUsed: time.Now()}
+	entry := &udpClientEntry{sess: sess}
+	entry.lastUsed.Store(nowNano)
+	e.udpMap[key] = entry
+	e.activeUDP.Add(1)
 	e.mu.Unlock()
 
 	e.wg.Add(1)
@@ -463,12 +519,16 @@ func (e *Engine) getOrCreateUDPSession(clientAddr *net.UDPAddr) (*qyproto.UDPSes
 	return sess, nil
 }
 
-func (e *Engine) udpReplyLoop(key string, clientAddr *net.UDPAddr, sess *qyproto.UDPSession) {
+func (e *Engine) udpReplyLoop(key udpClientKey, clientAddr *net.UDPAddr, sess *qyproto.UDPSession) {
 	defer e.wg.Done()
+	defer e.recoverPanic("udpReplyLoop")
 	defer func() {
 		e.mu.Lock()
-		delete(e.udpMap, key)
+		if cur, ok := e.udpMap[key]; ok && cur.sess == sess {
+			delete(e.udpMap, key)
+		}
 		e.mu.Unlock()
+		e.activeUDP.Add(-1)
 		_ = sess.Close()
 	}()
 	buf := make([]byte, 2048)
@@ -477,10 +537,10 @@ func (e *Engine) udpReplyLoop(key string, clientAddr *net.UDPAddr, sess *qyproto
 		srcIP, srcPort, payload, err := sess.Recv(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				e.mu.Lock()
+				e.mu.RLock()
 				entry := e.udpMap[key]
-				idle := entry == nil || time.Since(entry.lastUsed) >= 60*time.Second
-				e.mu.Unlock()
+				idle := entry == nil || time.Now().UnixNano()-entry.lastUsed.Load() >= int64(60*time.Second)
+				e.mu.RUnlock()
 				if idle {
 					return
 				}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
+	"syscall"
 
 	"github.com/lagofast/lagofast-vpn/pkg/nm"
 )
@@ -12,6 +14,10 @@ import (
 const Version = "1.0.0"
 
 func main() {
+	debug.SetGCPercent(400)
+	debug.SetMemoryLimit(64 << 20)
+	_ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, -10)
+
 	showVersion := flag.Bool("version", false, "Show version and exit")
 	debug := flag.Bool("debug", false, "Enable verbose debug logging")
 	busName := flag.String("bus-name", nm.DBusService, "D-Bus service name to register")

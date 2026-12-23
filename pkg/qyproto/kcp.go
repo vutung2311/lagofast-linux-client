@@ -969,6 +969,9 @@ func (c *KCPConn) SRTT() time.Duration {
 
 // Close stops background loops and closes the underlying UDP session.
 func (c *KCPConn) Close() error {
+	if c == nil {
+		return nil
+	}
 	var err error
 	c.once.Do(func() {
 		c.mu.Lock()

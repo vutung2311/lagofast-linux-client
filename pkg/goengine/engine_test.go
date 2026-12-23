@@ -72,6 +72,25 @@ func TestParseOrigDstCmsg(t *testing.T) {
 	if !ip.Equal(net.IPv4(47, 84, 153, 123)) || port != 4070 {
 		t.Fatalf("got %v:%d, want 47.84.153.123:4070", ip, port)
 	}
+
+	ip4, port4, err := ParseOrigDstCmsg4(oob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip4 != ([4]byte{47, 84, 153, 123}) || port4 != 4070 {
+		t.Fatalf("ParseOrigDstCmsg4 got %v:%d, want [47 84 153 123]:4070", ip4, port4)
+	}
+}
+
+func TestEngineStatsZeroValue(t *testing.T) {
+	var nilEng *Engine
+	if got := nilEng.Stats(); got.ActiveTCP != 0 || got.ActiveUDP != 0 {
+		t.Fatalf("nil engine stats = %+v, want zeros", got)
+	}
+	eng := New(Config{})
+	if got := eng.Stats(); got.ActiveTCP != 0 || got.ActiveUDP != 0 {
+		t.Fatalf("fresh engine stats = %+v, want zeros", got)
+	}
 }
 
 func TestEngineServeTCPConnMock(t *testing.T) {

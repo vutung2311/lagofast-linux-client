@@ -43,6 +43,46 @@ func TestUDPPacketCodec(t *testing.T) {
 	}
 }
 
+func TestUDPSessionSendInPlace(t *testing.T) {
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cli, err := net.DialUDP("udp4", nil, srv.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	sess := &UDPSession{conn: cli}
+	payload := []byte("fast-combat-pkt")
+	buf := make([]byte, UDPHeaderSize+len(payload)+16)
+	copy(buf[UDPHeaderSize:], payload)
+
+	if err := sess.SendInPlace([4]byte{47, 84, 144, 164}, 4020, buf, len(payload)); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	rbuf := make([]byte, 128)
+	n, _, err := srv.ReadFromUDP(rbuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dip, dport, got, err := DecodeUDPPacket(rbuf[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dip.Equal(net.IPv4(47, 84, 144, 164)) || dport != 4020 || !bytes.Equal(got, payload) {
+		t.Fatalf("got (%v:%d %q), want (47.84.144.164:4020 %q)", dip, dport, got, payload)
+	}
+	if err := sess.SendInPlace([4]byte{1, 1, 1, 1}, 53, buf[:4], len(payload)); !errors.Is(err, ErrBadUDPHeader) {
+		t.Fatalf("expected ErrBadUDPHeader for short buffer, got %v", err)
+	}
+}
+
 func TestDialDataUDPRoundTrip(t *testing.T) {
 	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
