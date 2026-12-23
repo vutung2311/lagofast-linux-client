@@ -284,11 +284,19 @@ func (e *Engine) dialRelayTCP(ctx context.Context, opt *qyproto.DataOption) (net
 
 	go func() {
 		conn, _, _, err := e.pool.DialDataTCP(raceCtx, opt)
-		resCh <- raceResult{conn: conn, err: err}
+		if err != nil || conn == nil {
+			resCh <- raceResult{err: err}
+			return
+		}
+		resCh <- raceResult{conn: conn}
 	}()
 	go func() {
 		conn, _, _, err := e.pool.DialDataKCP(raceCtx, opt)
-		resCh <- raceResult{conn: conn, err: err}
+		if err != nil || conn == nil {
+			resCh <- raceResult{err: err}
+			return
+		}
+		resCh <- raceResult{conn: conn}
 	}()
 
 	var lastErr error
@@ -364,6 +372,7 @@ func (e *Engine) ServeTCPConn(ctx context.Context, clientConn net.Conn, origDstI
 
 	relayConn, err := e.dialRelayTCP(dctx, opt)
 	if err != nil {
+		e.logf("[GoEngine] TCP %s:%d dial failed: %v\n", origDstIP, origDstPort, err)
 		return err
 	}
 	defer relayConn.Close()

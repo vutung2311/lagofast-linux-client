@@ -46,50 +46,6 @@ static close_fn real_close;
 static dup2_fn real_dup2;
 static dup3_fn real_dup3;
 
-static const char *g_device = "lagofast0";
-static socklen_t g_device_len = sizeof("lagofast0");
-
-#define MAX_GAME_SUBNETS 256
-struct cidr_entry {
-    uint32_t net;
-    uint32_t mask;
-};
-static struct cidr_entry g_game_subnets[MAX_GAME_SUBNETS];
-static int g_game_subnet_count = 0;
-
-static void load_game_subnets(void) {
-    FILE *fp = NULL;
-    const char *path = getenv("LAGOFAST_SUBNETS_FILE");
-    if (path && path[0]) {
-        fp = fopen(path, "r");
-    } else {
-        fp = fopen("/run/lagofast/subnets", "r");
-        if (!fp) {
-            /* Steam Runtime / umu-run srt-bwrap mounts the host filesystem under /run/host */
-            fp = fopen("/run/host/run/lagofast/subnets", "r");
-        }
-    }
-    if (!fp) return;
-
-    char line[64];
-    int count = 0;
-    while (count < MAX_GAME_SUBNETS && fgets(line, sizeof(line), fp)) {
-        char *slash = strchr(line, '/');
-        if (!slash) continue;
-        *slash = '\0';
-        int prefix = atoi(slash + 1);
-        if (prefix < 1 || prefix > 32) continue;
-        struct in_addr addr;
-        if (inet_pton(AF_INET, line, &addr) != 1) continue;
-        uint32_t mask = ~0u << (32 - prefix);
-        g_game_subnets[count].net = ntohl(addr.s_addr) & mask;
-        g_game_subnets[count].mask = mask;
-        count++;
-    }
-    fclose(fp);
-    g_game_subnet_count = count;
-}
-
 #define FD_CACHE_SIZE 65536
 #define FD_UDP_CONFIGURED 0x1
 #define FD_TCP_QUICKACK   0x2
@@ -116,12 +72,6 @@ static void resolve_all(void) {
 __attribute__((constructor))
 static void lagofast_bind_init(void) {
     resolve_all();
-    const char *dev = getenv("LAGOFAST_DEVICE");
-    if (dev && dev[0]) {
-        g_device = dev;
-        g_device_len = (socklen_t)(strlen(dev) + 1);
-    }
-    load_game_subnets();
 }
 
 static inline unsigned char fd_state_get(int fd) {
@@ -142,22 +92,6 @@ static inline int is_local_lan(uint32_t ip) {
            ((ip & 0xfff00000u) == 0xac100000u) || /* 172.16.0.0/12 */
            ((ip >> 16) == 0xa9fe) ||         /* 169.254.0.0/16 (link-local) */
            ((ip & 0xffc00000u) == 0x64400000u);   /* 100.64.0.0/10 (CGNAT / WireGuard) */
-}
-
-static inline int is_game_subnet(uint32_t ip) {
-    if (g_game_subnet_count > 0) {
-        for (int i = 0; i < g_game_subnet_count; i++) {
-            if ((ip & g_game_subnets[i].mask) == g_game_subnets[i].net) {
-                return 1;
-            }
-        }
-        return 0;
-    }
-    /* Fallback when /run/lagofast/subnets is not present */
-    return ((ip & 0xfff00000) == 0x08d00000) || // 8.208.0.0/12 (Alibaba SG/HK)
-           ((ip & 0xffff0000) == 0x2f540000) || // 47.84.0.0/16 (NetEase SG)
-           ((ip & 0xffff0000) == 0x2fed0000) || // 47.237.0.0/16
-           ((ip & 0xfffe0000) == 0x2f4c0000);   // 47.76.0.0/15 (47.76-47.77)
 }
 
 int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
@@ -269,11 +203,6 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
             } else if (port != 53) {
                 configure_udp_buffers(sockfd, 0);
             }
-
-            int is_web_port = (port == 80 || port == 443 || port == 8080 || port == 8443 || port == 8000);
-            if (!is_web_port || is_game_subnet(ip)) {
-                real_setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, g_device, g_device_len);
-            }
         }
     }
     return real_connect(sockfd, addr, addrlen);
@@ -290,11 +219,6 @@ static inline void maybe_configure_udp(int sockfd, const struct sockaddr *dest, 
     uint16_t port = ntohs(sin->sin_port);
     if (is_loopback(ip) || is_local_lan(ip) || port == 53) return;
 
-    /* Leave FD_UDP_CONFIGURED unset if binding fails (e.g. lagofast0 not up yet)
-     * so later packets can retry once the interface appears. */
-    if (real_setsockopt(sockfd, SOL_SOCKET, SO_BINDTODEVICE, g_device, g_device_len) != 0) {
-        return;
-    }
     configure_udp_buffers(sockfd, 0);
 
     fd_state_set(sockfd, FD_UDP_CONFIGURED | FD_QUICKACK_SKIP);
