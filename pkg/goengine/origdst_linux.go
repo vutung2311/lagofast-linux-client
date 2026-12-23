@@ -21,7 +21,6 @@ const (
 	ipRecvOrigDst    = 20 // linux/in.h IP_RECVORIGDSTADDR
 	ipOrigDstAddr    = 20 // linux/in.h IP_ORIGDSTADDR
 	tcpQuickAckOpt   = 12 // linux/tcp.h TCP_QUICKACK
-	soBusyPoll       = 46 // linux/socket.h SO_BUSY_POLL
 	udpMinRcvBuf     = 2 * 1024 * 1024
 	udpMinSndBuf     = 1 * 1024 * 1024
 	sockaddrInLength = 16
@@ -36,7 +35,6 @@ func tuneTransparentUDPSocketFD(fd int) {
 	}
 	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_PRIORITY, 6)
 	_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TOS, 0xb8)
-	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, soBusyPoll, 50)
 }
 
 // OriginalDstTCP reads the pre-NAT IPv4 destination (ip, port) of a redirected

@@ -14,7 +14,6 @@ import (
 const (
 	udpMinRcvBuf = 2 * 1024 * 1024
 	udpMinSndBuf = 1 * 1024 * 1024
-	soBusyPoll   = 46 // linux/socket.h SO_BUSY_POLL
 )
 
 var bypassMark atomic.Int32
@@ -58,12 +57,6 @@ func TuneSocketFD(fd int, isTCP, isIPv6 bool) error {
 		}
 		if cur, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF); err == nil && cur < udpMinSndBuf {
 			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, udpMinSndBuf)
-		}
-		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, soBusyPoll, 50); err != nil {
-			// Ignore expected EPERM/ENOPROTOOPT when unprivileged or unsupported.
-			if err != unix.EPERM && err != unix.ENOPROTOOPT && err != unix.EINVAL {
-				return err
-			}
 		}
 	}
 	return nil
