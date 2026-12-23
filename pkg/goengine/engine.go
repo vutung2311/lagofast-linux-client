@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ type Config struct {
 	DevSN        string
 	BypassMark   int
 	UseKCPForTCP bool
+	ProbeAddr    string
 	CgroupPath   string
 	CIDRs        []string
 	ExcludeIPs   []string
@@ -222,6 +224,142 @@ func (e *Engine) failoverReconnect() *qyproto.LinkSession {
 	return nil
 }
 
+func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, error) {
+	probeHost, probePort, hasProbe := parseProbeAddr(e.cfg.ProbeAddr)
+	if !hasProbe || len(e.cfg.Links) <= 1 {
+		var firstErr error
+		for i := range e.cfg.Links {
+			ls, err := e.dialLink(i)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				e.logf("[GoEngine] Control dial %s failed: %v\n", e.cfg.Links[i].EntryAddr, err)
+				continue
+			}
+			e.mu.Lock()
+			e.activeLinkIdx = i
+			e.mu.Unlock()
+			return ls, nil
+		}
+		return nil, firstErr
+	}
+
+	gradeLimit := len(e.cfg.Links)
+	if gradeLimit > 3 {
+		gradeLimit = 3
+	}
+
+	type gradedCandidate struct {
+		origIdx int
+		target  LinkTarget
+		grade   RouteGrade
+		ok      bool
+	}
+	results := make([]gradedCandidate, 0, gradeLimit)
+	var (
+		lastLS  *qyproto.LinkSession
+		lastIdx = -1
+		firstErr error
+	)
+
+	for i := 0; i < gradeLimit; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		if lastLS != nil {
+			if cerr := lastLS.Close(); cerr != nil {
+				e.logf("[GoEngine] Close candidate %s error: %v\n", e.cfg.Links[lastIdx].EntryAddr, cerr)
+			}
+			lastLS = nil
+			lastIdx = -1
+		}
+		t := e.cfg.Links[i]
+		ls, err := e.dialLink(i)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			e.logf("[GoEngine] Route grade %s (%d hops): control dial failed (%v)\n", t.EntryAddr, len(t.Hops), err)
+			results = append(results, gradedCandidate{origIdx: i, target: t})
+			continue
+		}
+		lastLS = ls
+		lastIdx = i
+
+		grade, gerr := gradeLinkE2E(ctx, ls, e.cfg.ZoneFlag, probeHost, probePort, 5)
+		if gerr != nil {
+			e.logf("[GoEngine] Route grade %s (%d hops): probe failed (%v)\n", t.EntryAddr, len(t.Hops), gerr)
+			results = append(results, gradedCandidate{origIdx: i, target: t})
+			continue
+		}
+		e.logf("[GoEngine] Route grade %s (%d hops): p50=%.1fms p95=%.1fms jit=%.1fms loss=%.0f%% score=%.1f\n",
+			t.EntryAddr, len(t.Hops), grade.P50Ms, grade.P95Ms, grade.JitterMs, grade.LossRate*100, grade.ScoreMs)
+		results = append(results, gradedCandidate{origIdx: i, target: t, grade: grade, ok: true})
+	}
+
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].ok != results[j].ok {
+			return results[i].ok
+		}
+		if results[i].ok && results[i].grade.ScoreMs != results[j].grade.ScoreMs {
+			return results[i].grade.ScoreMs < results[j].grade.ScoreMs
+		}
+		return results[i].origIdx < results[j].origIdx
+	})
+
+	reordered := make([]LinkTarget, 0, len(e.cfg.Links))
+	winnerOrigIdx := -1
+	var winnerGrade RouteGrade
+	winnerGraded := false
+	for _, r := range results {
+		if len(reordered) == 0 {
+			winnerOrigIdx = r.origIdx
+			winnerGrade = r.grade
+			winnerGraded = r.ok
+		}
+		reordered = append(reordered, r.target)
+	}
+	for i := gradeLimit; i < len(e.cfg.Links); i++ {
+		reordered = append(reordered, e.cfg.Links[i])
+	}
+	e.cfg.Links = reordered
+
+	if winnerGraded {
+		e.logf("[GoEngine] Selected best graded route: %s (score=%.1f, p50=%.1fms, p95=%.1fms, jit=%.1fms)\n",
+			e.cfg.Links[0].EntryAddr, winnerGrade.ScoreMs, winnerGrade.P50Ms, winnerGrade.P95Ms, winnerGrade.JitterMs)
+	}
+
+	// Keep the last-dialed session open if it won; otherwise close it and dial index 0.
+	if lastLS != nil && lastIdx == winnerOrigIdx {
+		e.mu.Lock()
+		e.activeLinkIdx = 0
+		e.mu.Unlock()
+		return lastLS, nil
+	}
+	if lastLS != nil {
+		if cerr := lastLS.Close(); cerr != nil {
+			e.logf("[GoEngine] Close candidate %s error: %v\n", e.cfg.Links[lastIdx].EntryAddr, cerr)
+		}
+	}
+
+	for i := range e.cfg.Links {
+		ls, err := e.dialLink(i)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			e.logf("[GoEngine] Control dial %s failed: %v\n", e.cfg.Links[i].EntryAddr, err)
+			continue
+		}
+		e.mu.Lock()
+		e.activeLinkIdx = i
+		e.mu.Unlock()
+		return ls, nil
+	}
+	return nil, firstErr
+}
+
 // Start authenticates the primary link (lazily reserving backups for failover
 // so LagoFast's 1-session-per-account limit never kicks a link with EOF),
 // opens TCP redirect + UDP TPROXY listeners, installs nftables rules, and
@@ -233,23 +371,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.ctx, e.cancel = context.WithCancel(ctx)
 	qyproto.SetBypassMark(e.cfg.BypassMark)
 
-	var activeLS *qyproto.LinkSession
-	var firstErr error
-	for i := range e.cfg.Links {
-		ls, err := e.dialLink(i)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			e.logf("[GoEngine] Control dial %s failed: %v\n", e.cfg.Links[i].EntryAddr, err)
-			continue
-		}
-		activeLS = ls
-		e.mu.Lock()
-		e.activeLinkIdx = i
-		e.mu.Unlock()
-		break
-	}
+	activeLS, firstErr := e.selectBestLink(e.ctx)
 	if activeLS == nil {
 		qyproto.SetBypassMark(0)
 		return fmt.Errorf("goengine: all relay control links failed: %w", firstErr)
@@ -616,40 +738,12 @@ func (e *Engine) udpReplyLoop(key udpClientKey, clientAddr *net.UDPAddr, sess *q
 	}
 }
 
-// shouldProactiveFailover implements ShortAuthControlSession-style degradation
-// detection: triggers failover after 3 consecutive degraded heartbeat ticks when
-// a backup link exists and the 60s cooldown has elapsed.
-func shouldProactiveFailover(state qyproto.LinkState, rtt, baseline time.Duration, degradedStreak int, hasBackup bool, sinceLastFailover time.Duration) (nextStreak int, trigger bool) {
-	if !hasBackup {
-		return 0, false
-	}
-	degraded := state == qyproto.LinkDegraded
-	if !degraded && baseline > 0 && rtt > 0 && rtt > baseline*5/2 && rtt-baseline >= 40*time.Millisecond {
-		degraded = true
-	}
-	if !degraded {
-		return 0, false
-	}
-	nextStreak = degradedStreak + 1
-	if nextStreak >= 3 && sinceLastFailover >= 60*time.Second {
-		return nextStreak, true
-	}
-	return nextStreak, false
-}
-
 func (e *Engine) statusLoop() {
 	defer e.wg.Done()
 	defer e.recoverPanic("statusLoop")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	var (
-		lastEntry      string
-		baselineRTT    time.Duration
-		degradedStreak int
-		lastFailover   time.Time
-	)
-	hasBackup := len(e.cfg.Links) > 1
 	for {
 		select {
 		case <-e.ctx.Done():
@@ -670,37 +764,8 @@ func (e *Engine) statusLoop() {
 					}
 					continue
 				}
-				lastFailover = time.Now()
-				baselineRTT = 0
-				degradedStreak = 0
 			}
 			m := active.Metrics()
-			if m.EntryAddr != lastEntry {
-				lastEntry = m.EntryAddr
-				baselineRTT = 0
-				degradedStreak = 0
-			}
-			if m.State == qyproto.LinkHealthy && m.RTT > 0 && (baselineRTT == 0 || m.RTT < baselineRTT) {
-				baselineRTT = m.RTT
-			}
-			since := time.Hour
-			if !lastFailover.IsZero() {
-				since = time.Since(lastFailover)
-			}
-			var trigger bool
-			degradedStreak, trigger = shouldProactiveFailover(m.State, m.RTT, baselineRTT, degradedStreak, hasBackup, since)
-			if trigger {
-				e.logf("[GoEngine] Active link %s degraded (state=%s rtt=%v baseline=%v); failing over to backup\n",
-					m.EntryAddr, m.State, m.RTT, baselineRTT)
-				if next := e.failoverReconnect(); next != nil {
-					active = next
-					m = active.Metrics()
-					lastEntry = m.EntryAddr
-					baselineRTT = 0
-					degradedStreak = 0
-					lastFailover = time.Now()
-				}
-			}
 			if e.cfg.OnStatus == nil {
 				continue
 			}

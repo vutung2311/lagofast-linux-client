@@ -35,7 +35,7 @@ func TestParseVPNOptions(t *testing.T) {
 			t.Fatalf("parseVPNOptions failed: %v", err)
 		}
 		o := prof.Options
-		if o.GameID != 54758 || o.ZoneID != 45983 || o.MultiHopMaxLinks != 2 || !o.KCP ||
+		if o.GameID != 54758 || o.ZoneID != 45983 || o.MultiHopMaxLinks != 4 || !o.KCP ||
 			o.KCPMode != tunnel.KCPModeAuto || o.KCPTunnels != 0 || o.TCPMultipath != "" ||
 			o.Capture != booster.CaptureGame || o.TunName != tunnel.DefaultTunName || o.MTU != tunnel.DefaultMTU {
 			t.Fatalf("unexpected defaults: %+v", o)

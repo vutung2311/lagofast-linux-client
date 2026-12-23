@@ -178,9 +178,9 @@ func (c *Client) GetShortestPaths(gameID, zoneID int, delays []HopDelay) (main, 
 	return main, replicas, nil
 }
 
-// hopPenaltyMs penalizes longer overlay chains so a 4-hop path only beats a
-// 1-hop path when it is meaningfully faster, rather than on sub-ms noise.
-const hopPenaltyMs = 3.0
+// hopPenaltyMs applies a small tie-breaker favoring fewer hops when two paths
+// have nearly identical measured delay, without distorting truly faster multi-hop routes.
+const hopPenaltyMs = 0.5
 
 func effectivePathDelay(n MultiHopNode) float64 {
 	extraHops := len(n.Path) - 1
@@ -431,46 +431,78 @@ func pathsSharePublicHop(a, b MultiHopNode) bool {
 // falls back to the lowest-latency distinct-entry candidate (safe in pure-Go
 // MultiLinkPool where each link uses an independent ConnectID).
 func PickLinks(main, replicas []MultiHopNode) []MultiHopNode {
+	return PickTopLinks(main, replicas, 2)
+}
+
+// PickTopLinks chooses the primary path plus up to maxLinks-1 additional
+// distinct-entry paths within maxBackupDeltaMs of the primary's effective delay.
+// Public-hop-disjoint candidates are preferred first, followed by distinct-entry
+// candidates, each ordered by effectivePathDelay (ties broken toward replicas).
+func PickTopLinks(main, replicas []MultiHopNode, maxLinks int) []MultiHopNode {
 	if len(main) == 0 {
 		return nil
+	}
+	if maxLinks <= 0 {
+		maxLinks = 4
 	}
 	primary := main[0]
 	primaryEff := effectivePathDelay(primary)
 	picked := []MultiHopNode{primary}
+	if maxLinks == 1 {
+		return picked
+	}
 
-	var (
-		bestDisjoint    MultiHopNode
-		bestDisjointEff float64
-		foundDisjoint   bool
-
-		bestDistinct    MultiHopNode
-		bestDistinctEff float64
-		foundDistinct   bool
-	)
+	seenEntry := map[string]bool{primary.PublicIP: true}
+	var disjoint, distinct []MultiHopNode
 
 	// Check replicas before main[1:] so ties break in favor of replica diversity.
+	type scoredCand struct {
+		node MultiHopNode
+		eff  float64
+		seq  int
+	}
+	var djScored, dsScored []scoredCand
+	seq := 0
 	for _, cand := range append(append([]MultiHopNode(nil), replicas...), main[1:]...) {
-		if cand.PublicIP == "" || cand.PublicIP == primary.PublicIP {
+		if cand.PublicIP == "" || seenEntry[cand.PublicIP] {
 			continue
 		}
 		eff := effectivePathDelay(cand)
-		if !pathsSharePublicHop(primary, cand) {
-			if !foundDisjoint || eff < bestDisjointEff {
-				bestDisjoint = cand
-				bestDisjointEff = eff
-				foundDisjoint = true
-			}
+		if eff > primaryEff+maxBackupDeltaMs {
+			continue
 		}
-		if !foundDistinct || eff < bestDistinctEff {
-			bestDistinct = cand
-			bestDistinctEff = eff
-			foundDistinct = true
+		seenEntry[cand.PublicIP] = true
+		sc := scoredCand{node: cand, eff: eff, seq: seq}
+		seq++
+		if !pathsSharePublicHop(primary, cand) {
+			djScored = append(djScored, sc)
+		} else {
+			dsScored = append(dsScored, sc)
 		}
 	}
-	if foundDisjoint && bestDisjointEff <= primaryEff+maxBackupDeltaMs {
-		picked = append(picked, bestDisjoint)
-	} else if foundDistinct && bestDistinctEff <= primaryEff+maxBackupDeltaMs {
-		picked = append(picked, bestDistinct)
+	sort.SliceStable(djScored, func(i, j int) bool {
+		if djScored[i].eff != djScored[j].eff {
+			return djScored[i].eff < djScored[j].eff
+		}
+		return djScored[i].seq < djScored[j].seq
+	})
+	sort.SliceStable(dsScored, func(i, j int) bool {
+		if dsScored[i].eff != dsScored[j].eff {
+			return dsScored[i].eff < dsScored[j].eff
+		}
+		return dsScored[i].seq < dsScored[j].seq
+	})
+	for _, sc := range djScored {
+		disjoint = append(disjoint, sc.node)
+	}
+	for _, sc := range dsScored {
+		distinct = append(distinct, sc.node)
+	}
+	for _, cand := range append(disjoint, distinct...) {
+		if len(picked) >= maxLinks {
+			break
+		}
+		picked = append(picked, cand)
 	}
 	return picked
 }
@@ -483,14 +515,17 @@ type MultiHopPlan struct {
 	Measured  int                      // candidates that answered ICMP
 }
 
-// PlanMultiHop runs candidates -> ICMP delays -> shortest paths -> up to 2 links.
+// PlanMultiHop runs candidates -> ICMP delays -> shortest paths -> up to 4 links.
 // It needs no tunnel and is safe to run while other connect work proceeds.
 func (c *Client) PlanMultiHop(gameID, zoneID int) (*MultiHopPlan, error) {
-	return c.PlanMultiHopLinks(gameID, zoneID, 2)
+	return c.PlanMultiHopLinks(gameID, zoneID, 4)
 }
 
 // PlanMultiHopLinks runs candidates -> ICMP delays -> shortest paths -> at most maxLinks links.
 func (c *Client) PlanMultiHopLinks(gameID, zoneID, maxLinks int) (*MultiHopPlan, error) {
+	if maxLinks <= 0 {
+		maxLinks = 4
+	}
 	cands, err := c.GetMultiHopCandidates(gameID, zoneID)
 	if err != nil {
 		return nil, err
@@ -504,10 +539,7 @@ func (c *Client) PlanMultiHopLinks(gameID, zoneID, maxLinks int) (*MultiHopPlan,
 		return nil, err
 	}
 	main, replicas = verifyPathsTCP(main, replicas, delays)
-	chosen := PickLinks(main, replicas)
-	if maxLinks > 0 && len(chosen) > maxLinks {
-		chosen = chosen[:maxLinks]
-	}
+	chosen := PickTopLinks(main, replicas, maxLinks)
 	plan := &MultiHopPlan{Measured: len(delays)}
 	for _, n := range chosen {
 		link, err := BuildMultiLink(n)

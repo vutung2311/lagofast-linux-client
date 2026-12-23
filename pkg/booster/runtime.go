@@ -40,7 +40,7 @@ type Options struct {
 	NodeIP           string
 	TunName          string
 	MTU              int
-	MultiHopMaxLinks int // < 0 defaults to 2; 0 disables multi-hop
+	MultiHopMaxLinks int // < 0 defaults to 4; 0 disables multi-hop
 	KCP              bool
 	KCPMode          tunnel.KCPMode
 	KCPTunnels       int
@@ -356,7 +356,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 	}
 	mhMaxLinks := opts.MultiHopMaxLinks
 	if mhMaxLinks < 0 {
-		mhMaxLinks = 2
+		mhMaxLinks = 4
 	}
 
 	mode := opts.Capture
@@ -755,6 +755,11 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		}
 	}
 
+	probeAddr := "1.1.1.1:80"
+	if opts.GameID == 54758 {
+		probeAddr = "8.221.198.190:80"
+	}
+
 	eng := goengine.New(goengine.Config{
 		Links:        targets,
 		Username:     accountName,
@@ -767,6 +772,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		// drop TCP payload over KCP (both KCP and KCP+TCPOverUDP time out with
 		// 0 bytes), so TCP flows must use DialDataTCP/DialDataTLS directly.
 		UseKCPForTCP: false,
+		ProbeAddr:    probeAddr,
 		CgroupPath:   scope.Path,
 		CIDRs:        combinedCIDRs,
 		ExcludeIPs:   excludeIPs,

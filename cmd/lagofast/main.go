@@ -248,7 +248,7 @@ func main() {
 		tunName := connCmd.String("i", tunnel.DefaultTunName, "TUN interface name")
 		mtu := connCmd.Int("mtu", tunnel.DefaultMTU, "TUN interface MTU")
 		multiHop := connCmd.Bool("multihop", true, "Enable multi-hop links")
-		multiHopLinks := connCmd.Int("multihop-links", 2, "Maximum multi-hop links (1 or 2)")
+		multiHopLinks := connCmd.Int("multihop-links", 4, "Maximum multi-hop links (1-4)")
 		kcpFlag := kcpModeFlag(tunnel.KCPModeAuto)
 		connCmd.Var(&kcpFlag, "kcp", "KCP mode: auto, force (1x ARQ), dup2 (2x redundant), or off")
 		kcpTunnels := connCmd.Int("kcp-tunnels", 0, "Number of pooled KCP tunnel connections (1-6, 0=auto/3)")
@@ -299,7 +299,7 @@ func main() {
 		if !*multiHop {
 			mhMaxLinks = 0
 		} else if mhMaxLinks <= 0 {
-			mhMaxLinks = 2
+			mhMaxLinks = 4
 		}
 
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -242,7 +242,7 @@ func TestDecodeAreaNodesPrefersFewerHopsWhenClose(t *testing.T) {
 	}
 }
 
-func TestDecodeAreaNodesPenalizes4HopOver2Hop(t *testing.T) {
+func TestDecodeAreaNodesHopTieBreakerDoesNotDistortFast4Hop(t *testing.T) {
 	areas := `[{"area":"sg","nodes":[` +
 		`{"id":4,"publicip":"4.4.4.4","delay":28.0,"path":[{"ip":"4.4.4.4","tcp_port":[1]},{"ip":"10.0.0.1","tcp_port":[1]},{"ip":"10.0.0.2","tcp_port":[1]},{"ip":"10.0.0.3","tcp_port":[1]}]},` +
 		`{"id":2,"publicip":"2.2.2.2","delay":32.0,"path":[{"ip":"2.2.2.2","tcp_port":[1]},{"ip":"10.0.0.9","tcp_port":[1]}]}]}]`
@@ -250,8 +250,32 @@ func TestDecodeAreaNodesPenalizes4HopOver2Hop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes) != 2 || nodes[0].ID != 2 {
-		t.Fatalf("expected 2-hop 32.0ms (35.0 eff) to beat 4-hop 28.0ms (37.0 eff), got order: %+v", nodes)
+	if len(nodes) != 2 || nodes[0].ID != 4 {
+		t.Fatalf("expected faster 4-hop 28.0ms (29.5 eff) to beat 2-hop 32.0ms (32.5 eff), got order: %+v", nodes)
+	}
+}
+
+func TestPickTopLinksReturnsUpToFourDistinctOrdered(t *testing.T) {
+	p := MultiHopNode{PublicIP: "1.1.1.1", Delay: 28, Path: []HopPathEntry{{IP: "1.1.1.1"}}}
+	colliding := MultiHopNode{
+		PublicIP: "2.2.2.2",
+		Delay:    29,
+		Path:     []HopPathEntry{{IP: "2.2.2.2"}, {IP: "1.1.1.1"}},
+	}
+	d1 := MultiHopNode{PublicIP: "3.3.3.3", Delay: 31, Path: []HopPathEntry{{IP: "3.3.3.3"}}}
+	d2 := MultiHopNode{PublicIP: "4.4.4.4", Delay: 30, Path: []HopPathEntry{{IP: "4.4.4.4"}}}
+	d3 := MultiHopNode{PublicIP: "5.5.5.5", Delay: 33, Path: []HopPathEntry{{IP: "5.5.5.5"}}}
+	tooSlow := MultiHopNode{PublicIP: "6.6.6.6", Delay: 50, Path: []HopPathEntry{{IP: "6.6.6.6"}}}
+
+	got := PickTopLinks([]MultiHopNode{p, d1, d3}, []MultiHopNode{colliding, d2, d1, tooSlow}, 4)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 links, got %d: %+v", len(got), got)
+	}
+	want := []string{"1.1.1.1", "4.4.4.4", "3.3.3.3", "5.5.5.5"}
+	for i, ip := range want {
+		if got[i].PublicIP != ip {
+			t.Fatalf("index %d: got %s, want %s (full=%+v)", i, got[i].PublicIP, ip, got)
+		}
 	}
 }
 

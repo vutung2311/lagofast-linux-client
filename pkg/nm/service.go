@@ -303,15 +303,17 @@ func parseVPNOptions(connection map[string]map[string]dbus.Variant) (vpnProfile,
 	nodeIP, _ := vpnSetting(vpnData, "node_ip")
 	nodeIP = strings.TrimSpace(nodeIP)
 
-	multiHopMaxLinks := 2
+	multiHopMaxLinks := 4
 	if rawMH, ok := vpnSetting(vpnData, "multihop"); ok {
 		switch strings.ToLower(strings.TrimSpace(rawMH)) {
 		case "off", "0", "false", "no":
 			multiHopMaxLinks = 0
 		case "1":
 			multiHopMaxLinks = 1
-		case "", "auto", "2", "on", "true", "yes":
+		case "2":
 			multiHopMaxLinks = 2
+		case "", "auto", "on", "true", "yes":
+			multiHopMaxLinks = 4
 		default:
 			if n, err := strconv.Atoi(strings.TrimSpace(rawMH)); err == nil && n > 0 {
 				multiHopMaxLinks = n

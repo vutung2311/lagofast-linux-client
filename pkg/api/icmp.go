@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -249,19 +250,27 @@ func probeHopUDPManyCtx(ctx context.Context, ip string, ports []int, count, maxM
 	return samples
 }
 
-// scoreHopSamples computes a jitter- and loss-penalized delay (ms) from RTT
-// samples. Returns ok=false if packet loss exceeds 34% (more than 2 of 6 lost).
+// scoreHopSamples computes a tail-latency-, jitter-, and loss-penalized delay
+// (ms) from RTT samples. Returns ok=false if packet loss exceeds 20%.
 func scoreHopSamples(samples []float64, totalProbes int) (float64, bool) {
 	if len(samples) == 0 || totalProbes < 1 {
 		return 0, false
 	}
 	lossRate := float64(totalProbes-len(samples)) / float64(totalProbes)
-	if lossRate > 0.34 {
+	if lossRate > 0.20 {
 		return 0, false
 	}
 	sorted := append([]float64(nil), samples...)
 	sort.Float64s(sorted)
 	med := sorted[len(sorted)/2]
+	p95Idx := int(math.Ceil(0.95*float64(len(sorted)))) - 1
+	if p95Idx < 0 {
+		p95Idx = 0
+	}
+	if p95Idx >= len(sorted) {
+		p95Idx = len(sorted) - 1
+	}
+	p95 := sorted[p95Idx]
 
 	var jitterSum float64
 	for _, s := range sorted {
@@ -272,7 +281,7 @@ func scoreHopSamples(samples []float64, totalProbes int) (float64, bool) {
 		jitterSum += diff
 	}
 	jitter := jitterSum / float64(len(sorted))
-	return roundTenth(med + 2.5*jitter + lossRate*150.0), true
+	return roundTenth(med + 1.5*(p95-med) + 2.0*jitter + lossRate*150.0), true
 }
 
 type hopProbeOutcome struct {
@@ -405,8 +414,8 @@ func MeasureHopDelaysWithGrace(
 // MeasureHopDelaysStable performs a two-stage probe:
 //  1. Fast 2-probe sweep across all candidates to shortlist the top `topN` lowest-RTT IPs,
 //     cancelling stragglers after a short grace period once enough replies arrive.
-//  2. Spaced 6-probe stability check (50 ms interval) on those shortlisted IPs,
-//     bailing out early once loss exceeds the threshold and penalizing jitter and loss.
+//  2. Spaced 8-probe stability check (40 ms interval) on those shortlisted IPs,
+//     bailing out early once loss exceeds the threshold and penalizing p95 tail, jitter, and loss.
 func MeasureHopDelaysStable(cands []HopCandidate, topN int, timeout time.Duration, concurrency int) []HopDelay {
 	stage1Conc := len(cands)
 	if stage1Conc < concurrency {
@@ -432,8 +441,8 @@ func MeasureHopDelaysStable(cands []HopCandidate, topN int, timeout time.Duratio
 	}
 
 	const (
-		stage2Probes   = 6
-		stage2Interval = 50 * time.Millisecond
+		stage2Probes   = 8
+		stage2Interval = 40 * time.Millisecond
 	)
 	if concurrency < 1 {
 		concurrency = 1

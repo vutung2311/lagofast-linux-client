@@ -134,29 +134,51 @@ func TestUnwrapTCPConn(t *testing.T) {
 	}
 }
 
-func TestShouldProactiveFailover(t *testing.T) {
-	// No backup link: never triggers even when degraded.
-	if s, trig := shouldProactiveFailover(qyproto.LinkDegraded, 100*time.Millisecond, 10*time.Millisecond, 5, false, 2*time.Minute); trig || s != 0 {
-		t.Fatalf("no-backup got (%d, %v), want (0, false)", s, trig)
+func TestScoreRouteSamples(t *testing.T) {
+	// Stable 3-hop route (30ms, tiny jitter) should beat a spiky 2-hop route (27ms median, 55ms spike).
+	stableSamples := []time.Duration{
+		30 * time.Millisecond,
+		30 * time.Millisecond,
+		31 * time.Millisecond,
+		29 * time.Millisecond,
+		30 * time.Millisecond,
 	}
-	// Single RTT spike: streak=1, does not trigger.
-	s, trig := shouldProactiveFailover(qyproto.LinkHealthy, 80*time.Millisecond, 10*time.Millisecond, 0, true, 2*time.Minute)
-	if trig || s != 1 {
-		t.Fatalf("single spike got (%d, %v), want (1, false)", s, trig)
+	stable, ok := ScoreRouteSamples(stableSamples, 5)
+	if !ok {
+		t.Fatal("stable samples should pass")
 	}
-	// Three consecutive degraded ticks after cooldown: triggers.
-	s, trig = shouldProactiveFailover(qyproto.LinkHealthy, 80*time.Millisecond, 10*time.Millisecond, 2, true, 2*time.Minute)
-	if !trig || s != 3 {
-		t.Fatalf("3rd degraded tick got (%d, %v), want (3, true)", s, trig)
+	// Exact math: p50=30, p95=31, jit=(0+0+1+1+0)/5=0.4, loss=0 -> 30 + 1.5*1 + 2*0.4 = 32.3
+	if stable.P50Ms != 30 || stable.P95Ms != 31 || stable.JitterMs < 0.399 || stable.JitterMs > 0.401 {
+		t.Fatalf("unexpected stable stats: %+v", stable)
 	}
-	// Within 60s cooldown: suppressed.
-	s, trig = shouldProactiveFailover(qyproto.LinkDegraded, 80*time.Millisecond, 10*time.Millisecond, 2, true, 20*time.Second)
-	if trig || s != 3 {
-		t.Fatalf("cooldown got (%d, %v), want (3, false)", s, trig)
+	if stable.ScoreMs < 32.299 || stable.ScoreMs > 32.301 {
+		t.Fatalf("stable ScoreMs = %.3f, want 32.300", stable.ScoreMs)
 	}
-	// Healthy tick resets streak.
-	if s, trig := shouldProactiveFailover(qyproto.LinkHealthy, 15*time.Millisecond, 10*time.Millisecond, 2, true, 2*time.Minute); trig || s != 0 {
-		t.Fatalf("healthy reset got (%d, %v), want (0, false)", s, trig)
+
+	spikySamples := []time.Duration{
+		26 * time.Millisecond,
+		27 * time.Millisecond,
+		27 * time.Millisecond,
+		28 * time.Millisecond,
+		55 * time.Millisecond,
+	}
+	spiky, ok := ScoreRouteSamples(spikySamples, 5)
+	if !ok {
+		t.Fatal("spiky samples with 0% loss should pass")
+	}
+	if stable.ScoreMs >= spiky.ScoreMs {
+		t.Fatalf("expected stable 3-hop (%.1f) to beat spiky 2-hop (%.1f)", stable.ScoreMs, spiky.ScoreMs)
+	}
+
+	// 1/5 loss (20%) passes with 30.0 penalty; 2/5 loss (40%) is rejected.
+	if g, ok := ScoreRouteSamples(stableSamples[:4], 5); !ok || g.LossRate != 0.2 {
+		t.Fatalf("20%% loss should pass with LossRate=0.2, got (%+v, %v)", g, ok)
+	}
+	if _, ok := ScoreRouteSamples(stableSamples[:3], 5); ok {
+		t.Fatal("40% loss (>25%) should be rejected")
+	}
+	if _, ok := ScoreRouteSamples(nil, 5); ok {
+		t.Fatal("empty samples should be rejected")
 	}
 }
 
