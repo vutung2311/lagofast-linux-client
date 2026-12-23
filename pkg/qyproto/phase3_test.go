@@ -390,3 +390,20 @@ func TestLinkSessionWorkingPortCache(t *testing.T) {
 		t.Fatalf("cached PreferredUDPPorts = %v, want 15659 first", gotUDP)
 	}
 }
+
+func TestMultiLinkPoolReplaceLinks(t *testing.T) {
+	oldLS := NewLinkSession("127.0.0.1:4201", nil, &ConnectAck{ConnectID: "old"})
+	newLS := NewLinkSession("127.0.0.1:4202", nil, &ConnectAck{ConnectID: "new"})
+
+	pool := NewMultiLinkPool(oldLS)
+	defer pool.Close()
+
+	pool.ReplaceLinks(newLS)
+	if oldLS.Metrics().State != LinkDown {
+		t.Fatalf("expected old link state LinkDown after ReplaceLinks, got %v", oldLS.Metrics().State)
+	}
+	active := pool.ActiveLink()
+	if active == nil || active.Ack().ConnectID != "new" {
+		t.Fatalf("expected active link 'new' after ReplaceLinks, got %+v", active)
+	}
+}

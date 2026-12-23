@@ -207,6 +207,7 @@ func TestEngineServeTCPConnMock(t *testing.T) {
 		t.Fatal(err)
 	}
 	ls := qyproto.NewLinkSession(net.JoinHostPort("127.0.0.1", strconv.Itoa(ctrlLn.Addr().(*net.TCPAddr).Port)), cc, ack)
+	ls.RecordWorkingTCP(uint32(dataPort), false)
 	eng := New(Config{ZoneFlag: "sg"})
 	eng.pool = qyproto.NewMultiLinkPool(ls)
 	defer eng.Close()
@@ -306,6 +307,7 @@ func TestEngineDualLegRaceFallsBackToTCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	ls := qyproto.NewLinkSession(net.JoinHostPort("127.0.0.1", strconv.Itoa(ctrlLn.Addr().(*net.TCPAddr).Port)), cc, ack)
+	ls.RecordWorkingTCP(uint32(dataPort), false)
 	eng := New(Config{ZoneFlag: "sg", UseKCPForTCP: true})
 	eng.pool = qyproto.NewMultiLinkPool(ls)
 	defer eng.Close()

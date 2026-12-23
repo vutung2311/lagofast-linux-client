@@ -78,12 +78,13 @@ type Engine struct {
 	udpReplies *UDPReplyPool
 	redirector *Redirector
 
-	mu        sync.RWMutex
-	udpMap    map[udpClientKey]*udpClientEntry
-	started   bool
-	closed    bool
-	activeTCP atomic.Int32
-	activeUDP atomic.Int32
+	mu            sync.RWMutex
+	udpMap        map[udpClientKey]*udpClientEntry
+	activeLinkIdx int
+	started       bool
+	closed        bool
+	activeTCP     atomic.Int32
+	activeUDP     atomic.Int32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -170,8 +171,61 @@ func (e *Engine) buildConnectReq(hops []qyproto.NodeInfo, linkIdx int) *qyproto.
 	}
 }
 
-// Start authenticates all configured links, opens TCP redirect + UDP TPROXY
-// listeners, installs nftables rules, and starts background forwarding loops.
+func (e *Engine) dialLink(idx int) (*qyproto.LinkSession, error) {
+	t := e.cfg.Links[idx]
+	dctx, cancel := context.WithTimeout(e.ctx, 8*time.Second)
+	defer cancel()
+	cc, ack, err := qyproto.DialControlTLS(dctx, t.EntryAddr, e.buildConnectReq(t.Hops, idx))
+	if err != nil {
+		return nil, err
+	}
+	ls := qyproto.NewLinkSession(t.EntryAddr, cc, ack)
+	ls.SetLogger(e.logf)
+	return ls, nil
+}
+
+func (e *Engine) failoverReconnect() *qyproto.LinkSession {
+	n := len(e.cfg.Links)
+	if n == 0 || e.ctx.Err() != nil {
+		return nil
+	}
+	e.mu.RLock()
+	start := e.activeLinkIdx
+	closed := e.closed
+	e.mu.RUnlock()
+	if closed {
+		return nil
+	}
+	for offset := 1; offset <= n; offset++ {
+		if e.ctx.Err() != nil {
+			return nil
+		}
+		idx := (start + offset) % n
+		ls, err := e.dialLink(idx)
+		if err != nil {
+			e.logf("[GoEngine] Failover dial %s failed: %v\n", e.cfg.Links[idx].EntryAddr, err)
+			continue
+		}
+		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			_ = ls.Close()
+			return nil
+		}
+		e.activeLinkIdx = idx
+		e.mu.Unlock()
+		e.pool.ReplaceLinks(ls)
+		m := ls.Metrics()
+		e.logf("[GoEngine] Failover/reconnected to %s (connect_id=%s)\n", m.EntryAddr, m.ConnectID)
+		return ls
+	}
+	return nil
+}
+
+// Start authenticates the primary link (lazily reserving backups for failover
+// so LagoFast's 1-session-per-account limit never kicks a link with EOF),
+// opens TCP redirect + UDP TPROXY listeners, installs nftables rules, and
+// starts background forwarding loops.
 func (e *Engine) Start(ctx context.Context) error {
 	if len(e.cfg.Links) == 0 {
 		return errors.New("goengine: no relay links configured")
@@ -179,51 +233,28 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.ctx, e.cancel = context.WithCancel(ctx)
 	qyproto.SetBypassMark(e.cfg.BypassMark)
 
-	type dialResult struct {
-		idx int
-		ls  *qyproto.LinkSession
-		err error
-	}
-	resCh := make(chan dialResult, len(e.cfg.Links))
-	for i, target := range e.cfg.Links {
-		go func(idx int, t LinkTarget) {
-			dctx, cancel := context.WithTimeout(e.ctx, 8*time.Second)
-			defer cancel()
-			cc, ack, err := qyproto.DialControlTLS(dctx, t.EntryAddr, e.buildConnectReq(t.Hops, idx))
-			if err != nil {
-				resCh <- dialResult{idx: idx, err: err}
-				return
-			}
-			ls := qyproto.NewLinkSession(t.EntryAddr, cc, ack)
-			ls.SetLogger(e.logf)
-			resCh <- dialResult{idx: idx, ls: ls}
-		}(i, target)
-	}
-
-	results := make([]*qyproto.LinkSession, len(e.cfg.Links))
+	var activeLS *qyproto.LinkSession
 	var firstErr error
-	for range e.cfg.Links {
-		r := <-resCh
-		if r.err != nil {
+	for i := range e.cfg.Links {
+		ls, err := e.dialLink(i)
+		if err != nil {
 			if firstErr == nil {
-				firstErr = r.err
+				firstErr = err
 			}
-			e.logf("[GoEngine] Control dial %s failed: %v\n", e.cfg.Links[r.idx].EntryAddr, r.err)
+			e.logf("[GoEngine] Control dial %s failed: %v\n", e.cfg.Links[i].EntryAddr, err)
 			continue
 		}
-		results[r.idx] = r.ls
+		activeLS = ls
+		e.mu.Lock()
+		e.activeLinkIdx = i
+		e.mu.Unlock()
+		break
 	}
-	var sessions []*qyproto.LinkSession
-	for _, ls := range results {
-		if ls != nil {
-			sessions = append(sessions, ls)
-		}
-	}
-	if len(sessions) == 0 {
+	if activeLS == nil {
 		qyproto.SetBypassMark(0)
 		return fmt.Errorf("goengine: all relay control links failed: %w", firstErr)
 	}
-	e.pool = qyproto.NewMultiLinkPool(sessions...)
+	e.pool = qyproto.NewMultiLinkPool(activeLS)
 
 	tcpLn, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
@@ -587,6 +618,7 @@ func (e *Engine) udpReplyLoop(key udpClientKey, clientAddr *net.UDPAddr, sess *q
 
 func (e *Engine) statusLoop() {
 	defer e.wg.Done()
+	defer e.recoverPanic("statusLoop")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -594,12 +626,23 @@ func (e *Engine) statusLoop() {
 		case <-e.ctx.Done():
 			return
 		case <-ticker.C:
-			if e.cfg.OnStatus == nil || e.pool == nil {
+			if e.pool == nil {
 				continue
 			}
 			active := e.pool.ActiveLink()
 			if active == nil {
-				e.cfg.OnStatus("DISCONNECTED", 0, "")
+				if e.cfg.OnStatus != nil {
+					e.cfg.OnStatus("RECONNECTING", 0, "")
+				}
+				active = e.failoverReconnect()
+				if active == nil {
+					if e.cfg.OnStatus != nil {
+						e.cfg.OnStatus("DISCONNECTED", 0, "")
+					}
+					continue
+				}
+			}
+			if e.cfg.OnStatus == nil {
 				continue
 			}
 			m := active.Metrics()

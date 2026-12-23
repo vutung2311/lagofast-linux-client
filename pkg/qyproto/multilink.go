@@ -328,6 +328,21 @@ func (p *MultiLinkPool) Add(ls *LinkSession) {
 	p.mu.Unlock()
 }
 
+// ReplaceLinks atomically swaps the pool's link sessions with links and closes
+// the previous sessions.
+func (p *MultiLinkPool) ReplaceLinks(links ...*LinkSession) {
+	next := append([]*LinkSession(nil), links...)
+	p.mu.Lock()
+	old := p.links
+	p.links = next
+	p.mu.Unlock()
+	for _, ls := range old {
+		if ls != nil {
+			_ = ls.Close()
+		}
+	}
+}
+
 // ActiveLink returns the best healthy link (lowest measured RTT, preserving
 // original order when RTT has not yet been measured). Falls back to degraded
 // links if none are healthy.
@@ -397,36 +412,38 @@ func (p *MultiLinkPool) DialDataTCP(ctx context.Context, opt *DataOption) (net.C
 			lopt.MTU = ls.ack.ConfigInfo.MTU
 		}
 		cachedPort, cachedTLS, hasCached := ls.WorkingTCP()
+		tryDial := func(useTLS bool, addr string, timeout time.Duration) (net.Conn, *DataAck, error) {
+			pctx := ctx
+			cancel := func() {}
+			if timeout > 0 {
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
+					pctx, cancel = context.WithTimeout(ctx, timeout)
+				}
+			}
+			defer cancel()
+			if useTLS {
+				return DialDataTLS(pctx, addr, &lopt)
+			}
+			return DialDataTCP(pctx, addr, &lopt)
+		}
 		for _, port := range ports {
 			addr := net.JoinHostPort(ls.entryIP, strconv.Itoa(int(port)))
-			tryTLSFirst := hasCached && port == cachedPort && cachedTLS
-			if tryTLSFirst {
-				conn, ack, err := DialDataTLS(ctx, addr, &lopt)
-				if err == nil {
-					ls.RecordWorkingTCP(port, true)
-					return conn, ack, ls, nil
-				}
+			// Prefer TLS first on uncached ports to match live LagoFast relays
+			// and avoid a wasted plain-TCP EOF round-trip on first connect.
+			firstTLS := !(hasCached && port == cachedPort && !cachedTLS)
+			conn, ack, err := tryDial(firstTLS, addr, 1500*time.Millisecond)
+			if err != nil {
 				lastErr = err
-				conn, ack, err = DialDataTCP(ctx, addr, &lopt)
-				if err == nil {
-					ls.RecordWorkingTCP(port, false)
-					return conn, ack, ls, nil
+				conn, ack, err = tryDial(!firstTLS, addr, 0)
+				if err != nil {
+					lastErr = err
+					continue
 				}
-				lastErr = err
-				continue
-			}
-			conn, ack, err := DialDataTCP(ctx, addr, &lopt)
-			if err == nil {
-				ls.RecordWorkingTCP(port, false)
+				ls.RecordWorkingTCP(port, !firstTLS)
 				return conn, ack, ls, nil
 			}
-			lastErr = err
-			conn, ack, err = DialDataTLS(ctx, addr, &lopt)
-			if err == nil {
-				ls.RecordWorkingTCP(port, true)
-				return conn, ack, ls, nil
-			}
-			lastErr = err
+			ls.RecordWorkingTCP(port, firstTLS)
+			return conn, ack, ls, nil
 		}
 	}
 	return nil, nil, nil, fmt.Errorf("qyproto: all links failed DialDataTCP: %w", lastErr)
