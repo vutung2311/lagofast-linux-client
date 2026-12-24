@@ -225,6 +225,28 @@ func (e *Engine) failoverReconnect() *qyproto.LinkSession {
 	return nil
 }
 
+type gradedCandidate struct {
+	origIdx int
+	target  LinkTarget
+	grade   RouteGrade
+	score   float64
+	hasE2E  bool
+	ok      bool
+}
+
+func gradedCandidateLess(a, b gradedCandidate) bool {
+	if a.ok != b.ok {
+		return a.ok
+	}
+	if a.ok && a.hasE2E != b.hasE2E {
+		return a.hasE2E
+	}
+	if a.ok && a.score != b.score {
+		return a.score < b.score
+	}
+	return a.origIdx < b.origIdx
+}
+
 func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, error) {
 	if len(e.cfg.Links) <= 1 {
 		var firstErr error
@@ -256,13 +278,6 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 		gradeLimit = 4
 	}
 
-	type gradedCandidate struct {
-		origIdx int
-		target  LinkTarget
-		grade   RouteGrade
-		score   float64
-		ok      bool
-	}
 	results := make([]gradedCandidate, 0, gradeLimit)
 	var (
 		lastLS   *qyproto.LinkSession
@@ -298,6 +313,7 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 			primaryGrade RouteGrade
 			primaryKind  string
 			usedHost     string
+			usedTarget   string
 			primaryOK    bool
 			lastE2EErr   error
 		)
@@ -309,14 +325,15 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 			if !ok {
 				continue
 			}
-			g, gerr := gradeLinkE2E(ctx, ls, e.cfg.ZoneFlag, host, port, 8)
+			g, kind, gerr := gradeLinkE2E(ctx, ls, e.cfg.ZoneFlag, host, port, 8, e.cfg.UseKCPForTCP)
 			if gerr != nil {
 				lastE2EErr = gerr
 				continue
 			}
 			primaryGrade = g
-			primaryKind = "e2e"
+			primaryKind = kind
 			usedHost = host
+			usedTarget = probeTargets[tIdx]
 			primaryOK = true
 			if i == 0 {
 				preferredTargetIdx = tIdx
@@ -333,6 +350,7 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 			}
 			primaryGrade = hbGrade
 			primaryKind = "hb"
+			usedTarget = "hb"
 		}
 
 		udpDstIP := usedHost
@@ -344,24 +362,19 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 		udpGrade, udpErr := gradeLinkUDP(ctx, ls, e.cfg.ZoneFlag, udpDstIP, 5)
 		udpOK := udpErr == nil
 		finalScore := CombineRouteGrades(primaryGrade, udpGrade, udpOK)
+		hasE2E := primaryKind == "e2e-kcp" || primaryKind == "e2e-tcp"
 
 		udpDesc := "fail(+50)"
 		if udpOK {
 			udpDesc = fmt.Sprintf("p50=%.1fms/jit=%.1fms/loss=%.0f%%", udpGrade.P50Ms, udpGrade.JitterMs, udpGrade.LossRate*100)
 		}
-		e.logf("[GoEngine] Route grade %s (%d hops): %s=%.1fms p95=%.1fms jit=%.1fms loss=%.0f%% udp=%s score=%.1f\n",
-			t.EntryAddr, len(t.Hops), primaryKind, primaryGrade.P50Ms, primaryGrade.P95Ms, primaryGrade.JitterMs, primaryGrade.LossRate*100, udpDesc, finalScore)
-		results = append(results, gradedCandidate{origIdx: i, target: t, grade: primaryGrade, score: finalScore, ok: true})
+		e.logf("[GoEngine] Route grade %s (%d hops) target=%s: %s=%.1fms p95=%.1fms jit=%.1fms loss=%.0f%% udp=%s score=%.1f\n",
+			t.EntryAddr, len(t.Hops), usedTarget, primaryKind, primaryGrade.P50Ms, primaryGrade.P95Ms, primaryGrade.JitterMs, primaryGrade.LossRate*100, udpDesc, finalScore)
+		results = append(results, gradedCandidate{origIdx: i, target: t, grade: primaryGrade, score: finalScore, hasE2E: hasE2E, ok: true})
 	}
 
 	sort.SliceStable(results, func(i, j int) bool {
-		if results[i].ok != results[j].ok {
-			return results[i].ok
-		}
-		if results[i].ok && results[i].score != results[j].score {
-			return results[i].score < results[j].score
-		}
-		return results[i].origIdx < results[j].origIdx
+		return gradedCandidateLess(results[i], results[j])
 	})
 
 	reordered := make([]LinkTarget, 0, len(e.cfg.Links))
@@ -523,12 +536,22 @@ func (e *Engine) acceptTCPLoop() {
 	}
 }
 
-// dialRelayTCP dials a TCP relay flow. When UseKCPForTCP is true, it races
-// KCP-over-UDP and plain TCP/TLS concurrently; whichever finishes its DataAck
-// handshake first wins and the loser is cancelled and closed cleanly.
+// shouldUseKCPForPort keeps short-lived HTTP/HTTPS traffic on plain TCP to
+// avoid unnecessary KCP tunnel churn while keeping game/combat ports on KCP.
+func shouldUseKCPForPort(port uint32) bool {
+	return port != 80 && port != 443
+}
+
+// dialRelayTCP dials a TCP relay flow. When UseKCPForTCP is true (and the
+// destination port is not HTTP/HTTPS), it races KCP-over-UDP and plain TCP/TLS
+// concurrently; whichever finishes its DataAck handshake first wins and the
+// loser is cancelled and closed cleanly.
 func (e *Engine) dialRelayTCP(ctx context.Context, opt *qyproto.DataOption) (net.Conn, error) {
-	if !e.cfg.UseKCPForTCP {
+	if !e.cfg.UseKCPForTCP || !shouldUseKCPForPort(opt.DstPort) {
 		conn, _, _, err := e.pool.DialDataTCP(ctx, opt)
+		if err == nil && e.cfg.UseKCPForTCP {
+			e.logf("[GoEngine] TCP %s:%d via tcp", opt.DstIP, opt.DstPort)
+		}
 		return conn, err
 	}
 

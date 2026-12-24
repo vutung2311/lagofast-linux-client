@@ -562,3 +562,36 @@ func TestEngineDualLegRaceFallsBackToTCP(t *testing.T) {
 	_ = clientEnd.Close()
 	<-serveDone
 }
+
+func TestShouldUseKCPForPort(t *testing.T) {
+	for _, port := range []uint32{80, 443} {
+		if shouldUseKCPForPort(port) {
+			t.Fatalf("shouldUseKCPForPort(%d) = true, want false", port)
+		}
+	}
+	for _, port := range []uint32{4060, 4080, 21308} {
+		if !shouldUseKCPForPort(port) {
+			t.Fatalf("shouldUseKCPForPort(%d) = false, want true", port)
+		}
+	}
+}
+
+func TestGradedCandidateLessPrefersE2EOverHeartbeat(t *testing.T) {
+	hbFast := gradedCandidate{origIdx: 0, ok: true, hasE2E: false, score: 8.5}
+	e2eSlow := gradedCandidate{origIdx: 1, ok: true, hasE2E: true, score: 38.0}
+	e2eFast := gradedCandidate{origIdx: 2, ok: true, hasE2E: true, score: 35.0}
+	failed := gradedCandidate{origIdx: 3, ok: false, hasE2E: false, score: 0}
+
+	if !gradedCandidateLess(e2eSlow, hbFast) {
+		t.Fatal("expected E2E grade to outrank faster 1-hop heartbeat grade")
+	}
+	if gradedCandidateLess(hbFast, e2eSlow) {
+		t.Fatal("1-hop heartbeat grade must not outrank E2E grade")
+	}
+	if !gradedCandidateLess(e2eFast, e2eSlow) {
+		t.Fatal("lower-score E2E grade should outrank higher-score E2E grade")
+	}
+	if !gradedCandidateLess(hbFast, failed) {
+		t.Fatal("working heartbeat grade should outrank failed grade")
+	}
+}

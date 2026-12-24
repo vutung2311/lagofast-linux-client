@@ -164,6 +164,9 @@ func (k *KCP) NoDelay(nodelay, interval, resend, nc int) {
 		k.nodelay = nodelay
 		if nodelay != 0 {
 			k.rxMinRTO = kcpRTONoDly
+			if k.rxSRTT == 0 && k.rxRTO > 80 {
+				k.rxRTO = 80
+			}
 		} else {
 			k.rxMinRTO = kcpRTOMin
 		}
@@ -614,6 +617,18 @@ func (k *KCP) Update(current uint32) {
 	k.AdjustLoss(current)
 }
 
+// FlushNow immediately transmits pending ACKs, window probes, and data
+// segments without waiting for the next interval tick.
+func (k *KCP) FlushNow(current uint32) {
+	k.current = current
+	if !k.updated {
+		k.updated = true
+		k.tsFlush = current + k.interval
+	}
+	k.Flush()
+	k.AdjustLoss(current)
+}
+
 // Flush immediately transmits pending ACKs, window probes, and data segments.
 func (k *KCP) Flush() {
 	if !k.updated || k.output == nil {
@@ -899,8 +914,8 @@ func DialDataKCP(ctx context.Context, addr string, opt *DataOption) (*KCPConn, *
 		_, _ = udp.WriteRaw(pkt)
 	})
 	c.kcp.SetStreamID(0)
-	// Match KcpUdpClient::initialTCP tuning: nodelay=1, interval=10, resend=3, nc=1, wnd=1024x1024.
-	c.kcp.NoDelay(1, 10, 3, 1)
+	// Low-stall gaming tuning: nodelay=1, interval=10, resend=2 (faster recovery), nc=1, wnd=1024x1024.
+	c.kcp.NoDelay(1, 10, 2, 1)
 	c.kcp.WndSize(1024, 1024)
 	c.kcp.SetMTU(1300)
 	c.kcp.Update(nowMS())
@@ -963,8 +978,7 @@ func (c *KCPConn) readLoop() {
 		if !c.closed {
 			c.kcp.Input(buf[:n])
 			if len(c.kcp.ackList) > 0 {
-				c.kcp.Update(nowMS())
-				c.kcp.Flush()
+				c.kcp.FlushNow(nowMS())
 			}
 			if c.kcp.PeekSize() >= 0 {
 				c.notifyRead()
@@ -1092,8 +1106,7 @@ func (c *KCPConn) Write(p []byte) (int, error) {
 		}
 		rem = rem[len(chunk):]
 	}
-	c.kcp.Update(nowMS())
-	c.kcp.Flush()
+	c.kcp.FlushNow(nowMS())
 	return len(p), nil
 }
 

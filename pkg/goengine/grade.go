@@ -128,40 +128,9 @@ func probeHTTPKeepAliveLoop(ctx context.Context, conn net.Conn, probeHost string
 	return grade, nil
 }
 
-func gradeLinkTCPConnect(ctx context.Context, pool *qyproto.MultiLinkPool, opt *qyproto.DataOption, probes int) (RouteGrade, error) {
-	samples := make([]time.Duration, 0, probes)
-	var lastErr error
-	for i := 0; i < probes; i++ {
-		if ctx.Err() != nil {
-			lastErr = ctx.Err()
-			break
-		}
-		dctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		start := time.Now()
-		conn, _, _, err := pool.DialDataTCP(dctx, opt)
-		cancel()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		samples = append(samples, time.Since(start))
-		if cerr := conn.Close(); cerr != nil {
-			lastErr = cerr
-		}
-	}
-	grade, ok := ScoreRouteSamples(samples, probes)
-	if !ok {
-		if lastErr != nil {
-			return grade, fmt.Errorf("insufficient TCP probe samples (%d/%d): %w", len(samples), probes, lastErr)
-		}
-		return grade, fmt.Errorf("TCP probe loss too high (%d/%d received)", len(samples), probes)
-	}
-	return grade, nil
-}
-
-func gradeLinkE2E(ctx context.Context, ls *qyproto.LinkSession, zoneFlag, probeHost string, probePort uint32, probes int) (RouteGrade, error) {
+func gradeLinkE2E(ctx context.Context, ls *qyproto.LinkSession, zoneFlag, probeHost string, probePort uint32, probes int, useKCP bool) (RouteGrade, string, error) {
 	if ls == nil {
-		return RouteGrade{}, errors.New("nil link session")
+		return RouteGrade{}, "", errors.New("nil link session")
 	}
 	if probes <= 0 {
 		probes = 5
@@ -177,9 +146,23 @@ func gradeLinkE2E(ctx context.Context, ls *qyproto.LinkSession, zoneFlag, probeH
 	dctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	conn, _, _, err := pool.DialDataTCP(dctx, opt)
+	var (
+		conn net.Conn
+		err  error
+		kind = "e2e-tcp"
+	)
+	if useKCP {
+		conn, _, _, err = pool.DialDataKCP(dctx, opt)
+		if err == nil {
+			kind = "e2e-kcp"
+		} else {
+			conn, _, _, err = pool.DialDataTCP(dctx, opt)
+		}
+	} else {
+		conn, _, _, err = pool.DialDataTCP(dctx, opt)
+	}
 	if err != nil {
-		return RouteGrade{}, fmt.Errorf("dial probe %s:%d: %w", probeHost, probePort, err)
+		return RouteGrade{}, "", fmt.Errorf("dial probe %s:%d: %w", probeHost, probePort, err)
 	}
 	if tc := unwrapTCPConn(conn); tc != nil {
 		if nerr := tc.SetNoDelay(true); nerr != nil {
@@ -202,14 +185,15 @@ func gradeLinkE2E(ctx context.Context, ls *qyproto.LinkSession, zoneFlag, probeH
 			if cerr := tlsConn.Close(); cerr != nil {
 				_ = cerr
 			}
-			if gerr == nil {
-				return grade, nil
+			if gerr != nil {
+				return RouteGrade{}, "", fmt.Errorf("https keep-alive probe %s:%d: %w", probeHost, probePort, gerr)
 			}
-		} else if cerr := conn.Close(); cerr != nil {
+			return grade, kind, nil
+		}
+		if cerr := conn.Close(); cerr != nil {
 			_ = cerr
 		}
-		// Fallback to raw TCP connect timing when TLS/HTTP keep-alive is unavailable on :443.
-		return gradeLinkTCPConnect(ctx, pool, opt, probes)
+		return RouteGrade{}, "", fmt.Errorf("tls handshake %s:%d: %w", probeHost, probePort, herr)
 	}
 
 	defer func() {
@@ -217,7 +201,8 @@ func gradeLinkE2E(ctx context.Context, ls *qyproto.LinkSession, zoneFlag, probeH
 			_ = cerr
 		}
 	}()
-	return probeHTTPKeepAliveLoop(ctx, conn, probeHost, probes)
+	grade, gerr := probeHTTPKeepAliveLoop(ctx, conn, probeHost, probes)
+	return grade, kind, gerr
 }
 
 func parseProbeAddr(addr string) (host string, port uint32, ok bool) {
