@@ -182,6 +182,56 @@ func TestScoreRouteSamples(t *testing.T) {
 	}
 }
 
+func TestPickHTTPKeepAliveProbe(t *testing.T) {
+	// Listener that returns Connection: close (must be skipped).
+	closeLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLn.Close()
+	closePort := strconv.Itoa(closeLn.Addr().(*net.TCPAddr).Port)
+	go func() {
+		for {
+			c, err := closeLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n"))
+			_ = c.Close()
+		}
+	}()
+
+	// Listener that returns keep-alive (must be selected).
+	okLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer okLn.Close()
+	okPort := strconv.Itoa(okLn.Addr().(*net.TCPAddr).Port)
+	go func() {
+		for {
+			c, err := okLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("HTTP/1.1 404 Not Found\r\nConnection: keep-alive\r\n\r\n"))
+			_ = c.Close()
+		}
+	}()
+
+	// Public-only wrapper must skip loopback and private IPs.
+	if got := PickHTTPKeepAliveProbe(context.Background(), []string{"127.0.0.1", "10.0.0.1", "192.168.1.1"}); got != "" {
+		t.Fatalf("expected empty for private/loopback IPs, got %q", got)
+	}
+	if got := pickHTTPKeepAliveProbePort(context.Background(), []string{"127.0.0.1"}, closePort, true); got != "" {
+		t.Fatalf("expected Connection: close server to be rejected, got %q", got)
+	}
+	want := "127.0.0.1:" + okPort
+	if got := pickHTTPKeepAliveProbePort(context.Background(), []string{"127.0.0.1"}, okPort, true); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestEngineServeTCPConnMock(t *testing.T) {
 	// Mock DataTCP echo relay.
 	dataLn, err := net.Listen("tcp4", "127.0.0.1:0")

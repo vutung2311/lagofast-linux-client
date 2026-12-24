@@ -171,3 +171,28 @@ func TestBuildNMConfigs(t *testing.T) {
 		t.Fatalf("unexpected mtu/prefix: %+v", ip4)
 	}
 }
+
+func TestConnectCancelsPendingQuitTimer(t *testing.T) {
+	s := &PluginService{
+		quitCh: make(chan struct{}),
+		state:  StateStopped,
+	}
+	s.releaseAndQuit(80 * time.Millisecond)
+
+	// Calling Connect with invalid config cancels the pending quitTimer from the
+	// prior Disconnect instead of refusing with "service process already used".
+	badConn := map[string]map[string]dbus.Variant{
+		"vpn": {"data": dbus.MakeVariant(map[string]string{"game_id": "bad"})},
+	}
+	derr := s.Connect(badConn)
+	if derr == nil || derr.Name != "org.freedesktop.NetworkManager.VPN.Error.BadArguments" {
+		t.Fatalf("expected BadArguments (not already-used refusal), got %v", derr)
+	}
+	// Disconnect cleans up the new timer cleanly.
+	s.releaseAndQuit(20 * time.Millisecond)
+	select {
+	case <-s.quitCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected quitCh to close after releaseAndQuit")
+	}
+}

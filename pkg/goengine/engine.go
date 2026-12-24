@@ -246,8 +246,8 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 	}
 
 	gradeLimit := len(e.cfg.Links)
-	if gradeLimit > 3 {
-		gradeLimit = 3
+	if gradeLimit > 4 {
+		gradeLimit = 4
 	}
 
 	type gradedCandidate struct {

@@ -755,9 +755,28 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		}
 	}
 
-	probeAddr := "1.1.1.1:80"
-	if opts.GameID == 54758 {
-		probeAddr = "8.221.198.190:80"
+	var detectionIPs []string
+	if acctRes.detail != nil {
+		for _, pz := range acctRes.detail.DelayDetectPingZones {
+			if strings.EqualFold(pz.Tag, zoneFlag) {
+				detectionIPs = append(detectionIPs, pz.DetectionIP...)
+			}
+		}
+		for _, pz := range acctRes.detail.DelayDetectPingZones {
+			if !strings.EqualFold(pz.Tag, zoneFlag) {
+				detectionIPs = append(detectionIPs, pz.DetectionIP...)
+			}
+		}
+	}
+	probeAddr := goengine.PickHTTPKeepAliveProbe(runCtx, detectionIPs)
+	if probeAddr == "" {
+		probeAddr = "1.1.1.1:80"
+	}
+	logf("[LagoFast] E2E route probe target: %s\n", probeAddr)
+
+	engineCIDRs := combinedCIDRs
+	if scope.Enabled() {
+		engineCIDRs = nil
 	}
 
 	eng := goengine.New(goengine.Config{
@@ -774,7 +793,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		UseKCPForTCP: false,
 		ProbeAddr:    probeAddr,
 		CgroupPath:   scope.Path,
-		CIDRs:        combinedCIDRs,
+		CIDRs:        engineCIDRs,
 		ExcludeIPs:   excludeIPs,
 		Logf:         logf,
 		OnStatus: func(state string, rttMs float64, activeLink string) {

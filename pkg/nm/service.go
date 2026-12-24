@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,11 +54,9 @@ type PluginService struct {
 	persist  bool
 	quitCh   chan struct{}
 	quitOnce sync.Once
-	// engineUsed is set once the QyProxy engine has been started; it cannot be
-	// started again in the same process.
-	engineUsed atomic.Bool
 
 	mu            sync.Mutex
+	quitTimer     *time.Timer
 	state         uint32
 	apiClient     *api.Client
 	connectCancel context.CancelFunc
@@ -178,23 +175,33 @@ func (s *PluginService) emitFailure(reason uint32) {
 }
 
 func (s *PluginService) releaseAndQuit(delay time.Duration) {
-	if s.persist && !s.engineUsed.Load() {
+	if s.persist {
 		return
 	}
-	// The QyProxy engine cannot be started twice in one process (lwIP netif_add
-	// fails), so drop the bus name before exiting: NM then spawns a fresh
-	// service for the next Connect instead of handing it to this exiting process.
-	if s.conn != nil && s.busName != "" {
-		if _, err := s.conn.ReleaseName(s.busName); err != nil {
-			log.Printf("[NM-LagoFast] Failed to release %s: %v", s.busName, err)
-		}
+	// Defer Name release and process exit so an immediate reconnect after
+	// Disconnect can cancel the timer and reuse this process with a fresh Go Engine.
+	s.mu.Lock()
+	if s.quitTimer != nil {
+		s.quitTimer.Stop()
 	}
-	go func() {
-		time.Sleep(delay)
+	s.quitTimer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		s.quitTimer = nil
+		stillStopped := s.state == StateStopped
+		s.mu.Unlock()
+		if !stillStopped {
+			return
+		}
+		if s.conn != nil && s.busName != "" {
+			if _, err := s.conn.ReleaseName(s.busName); err != nil {
+				log.Printf("[NM-LagoFast] Failed to release %s: %v", s.busName, err)
+			}
+		}
 		s.quitOnce.Do(func() {
 			close(s.quitCh)
 		})
-	}()
+	})
+	s.mu.Unlock()
 }
 
 // vpnSetting reads a per-connection setting. NetworkManager delivers VPN
@@ -442,13 +449,6 @@ func buildNMConfigs(info booster.TunnelInfo) (map[string]dbus.Variant, map[strin
 // Connect starts the LagoFast tunnel asynchronously and emits Config/Ip4Config on D-Bus.
 func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *dbus.Error {
 	log.Printf("[NM-LagoFast] Received Connect request from NetworkManager")
-	if s.engineUsed.Load() {
-		// A request that raced ReleaseName in Disconnect; the engine would come up
-		// without a working netif, so fail loudly and let NM start a new process.
-		log.Printf("[NM-LagoFast] Refusing Connect: this service process already ran the engine")
-		return dbus.NewError("org.freedesktop.NetworkManager.VPN.Error.ServiceStartFailed",
-			[]interface{}{"service process already used; retry to start a fresh one"})
-	}
 
 	s.mu.Lock()
 	switch s.state {
@@ -461,6 +461,10 @@ func (s *PluginService) Connect(connection map[string]map[string]dbus.Variant) *
 	case StateStopping:
 		s.mu.Unlock()
 		return dbus.NewError("org.freedesktop.NetworkManager.VPN.Error.StoppingInProgress", nil)
+	}
+	if s.quitTimer != nil {
+		s.quitTimer.Stop()
+		s.quitTimer = nil
 	}
 
 	profile, err := parseVPNOptions(connection)
@@ -543,9 +547,6 @@ func (s *PluginService) runConnect(connectCtx context.Context, connectDone chan 
 	opts := profile.Options
 	opts.Client = s.apiClient
 	opts.Session = sess
-	opts.OnEngineStarting = func() {
-		s.engineUsed.Store(true)
-	}
 
 	active, err := booster.Start(connectCtx, opts)
 	if err != nil {

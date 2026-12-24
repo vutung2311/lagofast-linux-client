@@ -179,3 +179,90 @@ func parseProbeAddr(addr string) (host string, port uint32, ok bool) {
 	}
 	return h, p, true
 }
+
+// PickHTTPKeepAliveProbe probes candidate public IPv4 addresses concurrently on
+// port 80 with HTTP/1.1 keep-alive HEAD requests and returns the first "ip:80"
+// that answers without "Connection: close". Returns "" if none qualify.
+func PickHTTPKeepAliveProbe(ctx context.Context, ips []string) string {
+	return pickHTTPKeepAliveProbePort(ctx, ips, "80", false)
+}
+
+func pickHTTPKeepAliveProbePort(ctx context.Context, ips []string, port string, allowLoopback bool) string {
+	seen := make(map[string]bool, len(ips))
+	cands := make([]string, 0, len(ips))
+	for _, raw := range ips {
+		ip := net.ParseIP(strings.TrimSpace(raw)).To4()
+		if ip == nil || ip.IsPrivate() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		if ip.IsLoopback() && !allowLoopback {
+			continue
+		}
+		s := ip.String()
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		cands = append(cands, s)
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	defer cancel()
+
+	resCh := make(chan string, len(cands))
+	for _, ip := range cands {
+		go func(ip string) {
+			addr := net.JoinHostPort(ip, port)
+			d := net.Dialer{Timeout: 600 * time.Millisecond}
+			conn, err := d.DialContext(probeCtx, "tcp4", addr)
+			if err != nil {
+				resCh <- ""
+				return
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(600 * time.Millisecond)); err != nil {
+				resCh <- ""
+				return
+			}
+			req := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", ip)
+			if _, err := conn.Write([]byte(req)); err != nil {
+				resCh <- ""
+				return
+			}
+			br := bufio.NewReaderSize(conn, 1024)
+			statusLine, err := br.ReadString('\n')
+			if err != nil || !strings.HasPrefix(statusLine, "HTTP/") {
+				resCh <- ""
+				return
+			}
+			for {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					resCh <- ""
+					return
+				}
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" {
+					resCh <- addr
+					return
+				}
+				lower := strings.ToLower(trimmed)
+				if strings.HasPrefix(lower, "connection:") && strings.Contains(lower, "close") {
+					resCh <- ""
+					return
+				}
+			}
+		}(ip)
+	}
+
+	for range cands {
+		if winner := <-resCh; winner != "" {
+			cancel()
+			return winner
+		}
+	}
+	return ""
+}
