@@ -434,10 +434,30 @@ func PickLinks(main, replicas []MultiHopNode) []MultiHopNode {
 	return PickTopLinks(main, replicas, 2)
 }
 
+// hopChainKey uniquely identifies a multi-hop route by its entry IP and full
+// sequence of hop IPs so distinct downstream chains sharing an entry POP are
+// not discarded before E2E grading.
+func hopChainKey(n MultiHopNode) string {
+	if len(n.Path) == 0 {
+		return n.PublicIP
+	}
+	var b strings.Builder
+	b.WriteString(n.PublicIP)
+	b.WriteByte('|')
+	for i, p := range n.Path {
+		if i > 0 {
+			b.WriteString("->")
+		}
+		b.WriteString(p.IP)
+	}
+	return b.String()
+}
+
 // PickTopLinks chooses the primary path plus up to maxLinks-1 additional
-// distinct-entry paths within maxBackupDeltaMs of the primary's effective delay.
-// Public-hop-disjoint candidates are preferred first, followed by distinct-entry
-// candidates, each ordered by effectivePathDelay (ties broken toward replicas).
+// distinct hop-chain paths within maxBackupDeltaMs of the primary's effective
+// delay. Candidates are deduplicated by full hop chain rather than entry IP so
+// shorter alternative chains sharing the primary entry POP can be E2E-graded
+// alongside diverse entries (when maxLinks > 2).
 func PickTopLinks(main, replicas []MultiHopNode, maxLinks int) []MultiHopNode {
 	if len(main) == 0 {
 		return nil
@@ -452,8 +472,9 @@ func PickTopLinks(main, replicas []MultiHopNode, maxLinks int) []MultiHopNode {
 		return picked
 	}
 
-	seenEntry := map[string]bool{primary.PublicIP: true}
-	var disjoint, distinct []MultiHopNode
+	seenPath := map[string]bool{hopChainKey(primary): true}
+	seenDisjointEntry := map[string]bool{primary.PublicIP: true}
+	seenDistinctEntry := map[string]bool{primary.PublicIP: true}
 
 	// Check replicas before main[1:] so ties break in favor of replica diversity.
 	type scoredCand struct {
@@ -461,49 +482,78 @@ func PickTopLinks(main, replicas []MultiHopNode, maxLinks int) []MultiHopNode {
 		eff  float64
 		seq  int
 	}
-	var djScored, dsScored []scoredCand
+	var shorterSameEntry, djScored, dsScored, sameEntryOther []scoredCand
 	seq := 0
 	for _, cand := range append(append([]MultiHopNode(nil), replicas...), main[1:]...) {
-		if cand.PublicIP == "" || seenEntry[cand.PublicIP] {
+		if cand.PublicIP == "" {
+			continue
+		}
+		key := hopChainKey(cand)
+		if seenPath[key] {
 			continue
 		}
 		eff := effectivePathDelay(cand)
 		if eff > primaryEff+maxBackupDeltaMs {
 			continue
 		}
-		seenEntry[cand.PublicIP] = true
+		seenPath[key] = true
 		sc := scoredCand{node: cand, eff: eff, seq: seq}
 		seq++
+
+		if cand.PublicIP == primary.PublicIP {
+			if len(cand.Path) > 0 && len(cand.Path) < len(primary.Path) {
+				shorterSameEntry = append(shorterSameEntry, sc)
+			} else {
+				sameEntryOther = append(sameEntryOther, sc)
+			}
+			continue
+		}
 		if !pathsSharePublicHop(primary, cand) {
-			djScored = append(djScored, sc)
-		} else {
+			if !seenDisjointEntry[cand.PublicIP] {
+				seenDisjointEntry[cand.PublicIP] = true
+				djScored = append(djScored, sc)
+			}
+		} else if !seenDistinctEntry[cand.PublicIP] {
+			seenDistinctEntry[cand.PublicIP] = true
 			dsScored = append(dsScored, sc)
 		}
 	}
-	sort.SliceStable(djScored, func(i, j int) bool {
-		if djScored[i].eff != djScored[j].eff {
-			return djScored[i].eff < djScored[j].eff
+
+	sort.SliceStable(shorterSameEntry, func(i, j int) bool {
+		if shorterSameEntry[i].eff != shorterSameEntry[j].eff {
+			return shorterSameEntry[i].eff < shorterSameEntry[j].eff
 		}
-		return djScored[i].seq < djScored[j].seq
+		return len(shorterSameEntry[i].node.Path) < len(shorterSameEntry[j].node.Path)
 	})
-	sort.SliceStable(dsScored, func(i, j int) bool {
-		if dsScored[i].eff != dsScored[j].eff {
-			return dsScored[i].eff < dsScored[j].eff
+	sortByEffSeq := func(list []scoredCand) {
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].eff != list[j].eff {
+				return list[i].eff < list[j].eff
+			}
+			return list[i].seq < list[j].seq
+		})
+	}
+	sortByEffSeq(djScored)
+	sortByEffSeq(dsScored)
+	sortByEffSeq(sameEntryOther)
+
+	appendList := func(list []scoredCand) {
+		for _, sc := range list {
+			if len(picked) >= maxLinks {
+				return
+			}
+			picked = append(picked, sc.node)
 		}
-		return dsScored[i].seq < dsScored[j].seq
-	})
-	for _, sc := range djScored {
-		disjoint = append(disjoint, sc.node)
 	}
-	for _, sc := range dsScored {
-		distinct = append(distinct, sc.node)
+
+	if maxLinks > 2 && len(shorterSameEntry) > 0 {
+		picked = append(picked, shorterSameEntry[0].node)
+		shorterSameEntry = shorterSameEntry[1:]
 	}
-	for _, cand := range append(disjoint, distinct...) {
-		if len(picked) >= maxLinks {
-			break
-		}
-		picked = append(picked, cand)
-	}
+	appendList(djScored)
+	appendList(dsScored)
+	appendList(shorterSameEntry)
+	appendList(sameEntryOther)
 	return picked
 }
 

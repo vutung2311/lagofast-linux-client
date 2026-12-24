@@ -279,6 +279,46 @@ func TestPickTopLinksReturnsUpToFourDistinctOrdered(t *testing.T) {
 	}
 }
 
+func TestPickTopLinksKeepsShorterSameEntryHopChain(t *testing.T) {
+	primary := MultiHopNode{
+		PublicIP: "216.133.159.134",
+		Delay:    42.0,
+		Path: []HopPathEntry{
+			{IP: "216.133.159.134"},
+			{IP: "43.156.239.188"},
+			{IP: "192.168.104.28"},
+			{IP: "192.168.104.67"},
+			{IP: "43.153.212.130"},
+		},
+	}
+	twoHopSameEntry := MultiHopNode{
+		PublicIP: "216.133.159.134",
+		Delay:    43.0,
+		Path: []HopPathEntry{
+			{IP: "216.133.159.134"},
+			{IP: "45.76.144.152"},
+		},
+	}
+	dupTwoHop := twoHopSameEntry
+	d1 := MultiHopNode{PublicIP: "13.212.241.104", Delay: 55.0, Path: []HopPathEntry{{IP: "13.212.241.104"}}}
+	d2 := MultiHopNode{PublicIP: "38.54.15.181", Delay: 60.0, Path: []HopPathEntry{{IP: "38.54.15.181"}}}
+	d3 := MultiHopNode{PublicIP: "43.133.47.137", Delay: 65.0, Path: []HopPathEntry{{IP: "43.133.47.137"}}}
+
+	got := PickTopLinks([]MultiHopNode{primary, twoHopSameEntry, d1, d2, d3}, []MultiHopNode{dupTwoHop}, 4)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 links, got %d: %+v", len(got), got)
+	}
+	if len(got[0].Path) != 5 || got[0].PublicIP != "216.133.159.134" {
+		t.Fatalf("index 0 should be 5-hop primary, got %+v", got[0])
+	}
+	if len(got[1].Path) != 2 || got[1].PublicIP != "216.133.159.134" {
+		t.Fatalf("index 1 should be shorter 2-hop chain on same entry, got %+v", got[1])
+	}
+	if got[2].PublicIP != "13.212.241.104" || got[3].PublicIP != "38.54.15.181" {
+		t.Fatalf("expected disjoint backups at indices 2-3, got %s and %s", got[2].PublicIP, got[3].PublicIP)
+	}
+}
+
 func TestScoreHopSamplesPenalizesJitterAndLoss(t *testing.T) {
 	stable, ok := scoreHopSamples([]float64{10, 10.2, 9.8, 10, 10.1, 9.9}, 6)
 	if !ok {
