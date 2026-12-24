@@ -65,7 +65,7 @@ func ScoreRouteSamples(samples []time.Duration, totalProbes int) (RouteGrade, bo
 		jitterSum += diff
 	}
 	jitter := jitterSum / float64(len(ms))
-	score := p50 + 1.5*(p95-p50) + 2.0*jitter + 150.0*lossRate
+	score := p50 + 0.75*(p95-p50) + 1.5*jitter + 150.0*lossRate
 	return RouteGrade{
 		P50Ms:    p50,
 		P95Ms:    p95,
@@ -244,7 +244,7 @@ func CombineRouteGrades(primary RouteGrade, udp RouteGrade, udpOK bool) float64 
 	if !udpOK {
 		return primary.ScoreMs + 50.0
 	}
-	return primary.ScoreMs + 1.5*(udp.P95Ms-udp.P50Ms) + 0.5*udp.JitterMs + 150.0*udp.LossRate
+	return primary.ScoreMs + 0.5*(udp.P95Ms-udp.P50Ms) + 0.5*udp.JitterMs + 150.0*udp.LossRate
 }
 
 func gradeLinkUDP(ctx context.Context, ls *qyproto.LinkSession, zoneFlag, dstIP string, probes int) (RouteGrade, error) {

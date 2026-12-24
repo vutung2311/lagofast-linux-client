@@ -309,7 +309,7 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 			if !ok {
 				continue
 			}
-			g, gerr := gradeLinkE2E(ctx, ls, e.cfg.ZoneFlag, host, port, 5)
+			g, gerr := gradeLinkE2E(ctx, ls, e.cfg.ZoneFlag, host, port, 8)
 			if gerr != nil {
 				lastE2EErr = gerr
 				continue
@@ -341,7 +341,7 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 				udpDstIP = h
 			}
 		}
-		udpGrade, udpErr := gradeLinkUDP(ctx, ls, e.cfg.ZoneFlag, udpDstIP, 3)
+		udpGrade, udpErr := gradeLinkUDP(ctx, ls, e.cfg.ZoneFlag, udpDstIP, 5)
 		udpOK := udpErr == nil
 		finalScore := CombineRouteGrades(primaryGrade, udpGrade, udpOK)
 

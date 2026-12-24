@@ -284,7 +284,7 @@ func PublicHopIPs(nodes ...MultiHopNode) []string {
 
 // maxBackupDeltaMs caps how much slower a backup link may be relative to the
 // primary link before we skip it rather than risking failover latency spikes.
-const maxBackupDeltaMs = 15.0
+const maxBackupDeltaMs = 35.0
 
 var tcpHandshakeProbeFn = probeEntryTCPHandshake
 
@@ -530,7 +530,7 @@ func (c *Client) PlanMultiHopLinks(gameID, zoneID, maxLinks int) (*MultiHopPlan,
 	if err != nil {
 		return nil, err
 	}
-	delays := MeasureHopDelaysStable(cands, 30, 500*time.Millisecond, 80)
+	delays := MeasureHopDelaysStable(cands, 80, 500*time.Millisecond, 80)
 	if len(delays) == 0 {
 		return nil, fmt.Errorf("none of %d hop candidates answered ICMP", len(cands))
 	}

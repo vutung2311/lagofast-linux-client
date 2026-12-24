@@ -116,15 +116,15 @@ func TestPickLinksTieBreaksToReplica(t *testing.T) {
 
 func TestPickLinksDropsSlowBackup(t *testing.T) {
 	primary := MultiHopNode{PublicIP: "1.1.1.1", Delay: 30}
-	withinCap := MultiHopNode{PublicIP: "2.2.2.2", Delay: 42} // +12ms <= 15ms cap
+	withinCap := MultiHopNode{PublicIP: "2.2.2.2", Delay: 60} // +30ms <= 35ms cap
 	got := PickLinks([]MultiHopNode{primary}, []MultiHopNode{withinCap})
 	if len(got) != 2 || got[1].PublicIP != "2.2.2.2" {
-		t.Fatalf("expected backup within 15ms cap (+12ms) to be kept, got %+v", got)
+		t.Fatalf("expected backup within 35ms cap (+30ms) to be kept, got %+v", got)
 	}
-	tooSlow := MultiHopNode{PublicIP: "3.3.3.3", Delay: 50} // +20ms > 15ms cap
+	tooSlow := MultiHopNode{PublicIP: "3.3.3.3", Delay: 70} // +40ms > 35ms cap
 	got = PickLinks([]MultiHopNode{primary}, []MultiHopNode{tooSlow})
 	if len(got) != 1 || got[0].PublicIP != "1.1.1.1" {
-		t.Fatalf("expected slow backup (+20ms) to be omitted, got %+v", got)
+		t.Fatalf("expected slow backup (+40ms) to be omitted, got %+v", got)
 	}
 }
 
@@ -265,7 +265,7 @@ func TestPickTopLinksReturnsUpToFourDistinctOrdered(t *testing.T) {
 	d1 := MultiHopNode{PublicIP: "3.3.3.3", Delay: 31, Path: []HopPathEntry{{IP: "3.3.3.3"}}}
 	d2 := MultiHopNode{PublicIP: "4.4.4.4", Delay: 30, Path: []HopPathEntry{{IP: "4.4.4.4"}}}
 	d3 := MultiHopNode{PublicIP: "5.5.5.5", Delay: 33, Path: []HopPathEntry{{IP: "5.5.5.5"}}}
-	tooSlow := MultiHopNode{PublicIP: "6.6.6.6", Delay: 50, Path: []HopPathEntry{{IP: "6.6.6.6"}}}
+	tooSlow := MultiHopNode{PublicIP: "6.6.6.6", Delay: 70, Path: []HopPathEntry{{IP: "6.6.6.6"}}}
 
 	got := PickTopLinks([]MultiHopNode{p, d1, d3}, []MultiHopNode{colliding, d2, d1, tooSlow}, 4)
 	if len(got) != 4 {

@@ -149,12 +149,12 @@ func TestScoreRouteSamples(t *testing.T) {
 	if !ok {
 		t.Fatal("stable samples should pass")
 	}
-	// Exact math: p50=30, p95=31, jit=(0+0+1+1+0)/5=0.4, loss=0 -> 30 + 1.5*1 + 2*0.4 = 32.3
+	// Exact math: p50=30, p95=31, jit=(0+0+1+1+0)/5=0.4, loss=0 -> 30 + 0.75*1 + 1.5*0.4 = 31.35
 	if stable.P50Ms != 30 || stable.P95Ms != 31 || stable.JitterMs < 0.399 || stable.JitterMs > 0.401 {
 		t.Fatalf("unexpected stable stats: %+v", stable)
 	}
-	if stable.ScoreMs < 32.299 || stable.ScoreMs > 32.301 {
-		t.Fatalf("stable ScoreMs = %.3f, want 32.300", stable.ScoreMs)
+	if stable.ScoreMs < 31.349 || stable.ScoreMs > 31.351 {
+		t.Fatalf("stable ScoreMs = %.3f, want 31.350", stable.ScoreMs)
 	}
 
 	spikySamples := []time.Duration{
@@ -291,6 +291,44 @@ func TestCombineRouteGrades(t *testing.T) {
 	}
 	if sBroken != base.ScoreMs+50.0 {
 		t.Fatalf("broken UDP score = %.1f, want %.1f", sBroken, base.ScoreMs+50.0)
+	}
+
+	// Regression from 12:39 live grading: fast 35.5ms SG route with a mild 5ms tail blip
+	// must beat a flat 48.3ms HCMC route, while a severely spiky/lossy 35ms route still loses.
+	sgPrimary, ok := ScoreRouteSamples([]time.Duration{
+		35000 * time.Microsecond,
+		35200 * time.Microsecond,
+		35500 * time.Microsecond,
+		35500 * time.Microsecond,
+		35600 * time.Microsecond,
+		35800 * time.Microsecond,
+		36000 * time.Microsecond,
+		40700 * time.Microsecond,
+	}, 8)
+	if !ok {
+		t.Fatal("sgPrimary should pass")
+	}
+	hcmcPrimary, ok := ScoreRouteSamples([]time.Duration{
+		48000 * time.Microsecond,
+		48100 * time.Microsecond,
+		48200 * time.Microsecond,
+		48300 * time.Microsecond,
+		48300 * time.Microsecond,
+		48400 * time.Microsecond,
+		48600 * time.Microsecond,
+		49400 * time.Microsecond,
+	}, 8)
+	if !ok {
+		t.Fatal("hcmcPrimary should pass")
+	}
+	sgScore := CombineRouteGrades(sgPrimary, RouteGrade{P50Ms: 31.3, P95Ms: 36.3, JitterMs: 1.5, LossRate: 0}, true)
+	hcmcScore := CombineRouteGrades(hcmcPrimary, RouteGrade{P50Ms: 9.2, P95Ms: 9.5, JitterMs: 0.1, LossRate: 0}, true)
+	if sgScore >= hcmcScore {
+		t.Fatalf("expected SG 35.5ms route (%.2f) to beat HCMC 48.3ms route (%.2f)", sgScore, hcmcScore)
+	}
+	lossySG := CombineRouteGrades(sgPrimary, spikyUDP, true)
+	if lossySG <= hcmcScore {
+		t.Fatalf("expected severely spiky/lossy SG route (%.2f) to lose to flat HCMC route (%.2f)", lossySG, hcmcScore)
 	}
 }
 
