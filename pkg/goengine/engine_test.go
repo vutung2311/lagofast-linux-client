@@ -277,6 +277,48 @@ func TestPickGameProbeTLSAndTCPFallback(t *testing.T) {
 	}
 }
 
+func TestCombineRouteGrades(t *testing.T) {
+	base := RouteGrade{P50Ms: 35, P95Ms: 36, JitterMs: 0.4, ScoreMs: 37.3}
+	cleanUDP := RouteGrade{P50Ms: 10, P95Ms: 10.5, JitterMs: 0.2, LossRate: 0}
+	spikyUDP := RouteGrade{P50Ms: 10, P95Ms: 30, JitterMs: 8.0, LossRate: 0.1}
+
+	sClean := CombineRouteGrades(base, cleanUDP, true)
+	sSpiky := CombineRouteGrades(base, spikyUDP, true)
+	sBroken := CombineRouteGrades(base, RouteGrade{}, false)
+
+	if sClean >= sSpiky {
+		t.Fatalf("expected clean UDP score (%.1f) < spiky UDP score (%.1f)", sClean, sSpiky)
+	}
+	if sBroken != base.ScoreMs+50.0 {
+		t.Fatalf("broken UDP score = %.1f, want %.1f", sBroken, base.ScoreMs+50.0)
+	}
+}
+
+func TestPickGameProbesOrder(t *testing.T) {
+	// Two local listeners: one returns keep-alive, one returns close.
+	okLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer okLn.Close()
+	okPort := strconv.Itoa(okLn.Addr().(*net.TCPAddr).Port)
+	go func() {
+		for {
+			c, err := okLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n"))
+			_ = c.Close()
+		}
+	}()
+
+	got := pickAllProbesWithMode(context.Background(), []string{"127.0.0.1", "127.0.0.1"}, okPort, probeModeHTTP, true)
+	if len(got) != 1 || got[0] != "127.0.0.1:"+okPort {
+		t.Fatalf("expected deduplicated [127.0.0.1:%s], got %v", okPort, got)
+	}
+}
+
 func TestEngineServeTCPConnMock(t *testing.T) {
 	// Mock DataTCP echo relay.
 	dataLn, err := net.Listen("tcp4", "127.0.0.1:0")

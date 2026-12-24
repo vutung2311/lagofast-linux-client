@@ -236,18 +236,141 @@ func parseProbeAddr(addr string) (host string, port uint32, ok bool) {
 	return h, p, true
 }
 
-// PickGameProbe selects an up-to-date game-region probe target from ips in
-// priority order: (1) HTTP/1.1 keep-alive on :80, (2) HTTPS/1.1 keep-alive on
-// :443, (3) plain TCP connect on :443. Returns "" if none respond (never falls
-// back to an unrelated external IP like 1.1.1.1).
+// CombineRouteGrades merges the primary route grade (E2E TCP/HTTP/TLS or CPL
+// heartbeat fallback) with UDP data-plane probe health. A healthy UDP data
+// plane adds only its tail-latency, jitter, and loss penalties; a failed UDP
+// probe incurs a flat +50ms penalty so broken-UDP relays rank below working ones.
+func CombineRouteGrades(primary RouteGrade, udp RouteGrade, udpOK bool) float64 {
+	if !udpOK {
+		return primary.ScoreMs + 50.0
+	}
+	return primary.ScoreMs + 1.5*(udp.P95Ms-udp.P50Ms) + 0.5*udp.JitterMs + 150.0*udp.LossRate
+}
+
+func gradeLinkUDP(ctx context.Context, ls *qyproto.LinkSession, zoneFlag, dstIP string, probes int) (RouteGrade, error) {
+	if ls == nil {
+		return RouteGrade{}, errors.New("nil link session")
+	}
+	if probes <= 0 {
+		probes = 3
+	}
+	if dstIP == "" {
+		dstIP = "47.237.15.127"
+	}
+	pool := qyproto.NewMultiLinkPool(ls)
+	opt := &qyproto.DataOption{
+		SrcIP:   "10.10.10.2",
+		SrcPort: 45691,
+		DstIP:   dstIP,
+		DstPort: 4000,
+		Area:    zoneFlag,
+	}
+	samples := make([]time.Duration, 0, probes)
+	var lastErr error
+	for i := 0; i < probes; i++ {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		dctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		start := time.Now()
+		sess, _, _, err := pool.DialDataUDP(dctx, opt)
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		samples = append(samples, time.Since(start))
+		if cerr := sess.Close(); cerr != nil {
+			lastErr = cerr
+		}
+	}
+	grade, ok := ScoreRouteSamples(samples, probes)
+	if !ok {
+		if lastErr != nil {
+			return grade, fmt.Errorf("UDP probe failed (%d/%d): %w", len(samples), probes, lastErr)
+		}
+		return grade, fmt.Errorf("UDP probe loss too high (%d/%d)", len(samples), probes)
+	}
+	return grade, nil
+}
+
+func gradeLinkHeartbeat(ctx context.Context, ls *qyproto.LinkSession, probes int) (RouteGrade, error) {
+	if ls == nil {
+		return RouteGrade{}, errors.New("nil link session")
+	}
+	if probes <= 0 {
+		probes = 5
+	}
+	samples := make([]time.Duration, 0, probes)
+	var lastErr error
+	for i := 0; i < probes; i++ {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		if i > 0 {
+			t := time.NewTimer(40 * time.Millisecond)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				lastErr = ctx.Err()
+				i = probes
+				continue
+			}
+		}
+		pctx, cancel := context.WithTimeout(ctx, 1000*time.Millisecond)
+		rtt, err := ls.ProbeHeartbeat(pctx)
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		samples = append(samples, rtt)
+	}
+	grade, ok := ScoreRouteSamples(samples, probes)
+	if !ok {
+		if lastErr != nil {
+			return grade, fmt.Errorf("heartbeat probe failed (%d/%d): %w", len(samples), probes, lastErr)
+		}
+		return grade, fmt.Errorf("heartbeat probe loss too high (%d/%d)", len(samples), probes)
+	}
+	return grade, nil
+}
+
+// PickGameProbes returns all reachable game-region probe targets from ips,
+// ranked by quality tier: (1) HTTP/1.1 keep-alive on :80, (2) HTTPS/1.1
+// keep-alive on :443, (3) plain TCP connect on :443, each ordered fastest-first.
+// Each IP appears at most once at its highest-quality tier. Never falls back
+// to an unrelated external IP like 1.1.1.1.
+func PickGameProbes(ctx context.Context, ips []string) []string {
+	seenIP := make(map[string]bool, len(ips))
+	var out []string
+	appendUnique := func(addrs []string) {
+		for _, addr := range addrs {
+			h, _, err := net.SplitHostPort(addr)
+			if err != nil || seenIP[h] {
+				continue
+			}
+			seenIP[h] = true
+			out = append(out, addr)
+		}
+	}
+	appendUnique(pickAllProbesWithMode(ctx, ips, "80", probeModeHTTP, false))
+	appendUnique(pickAllProbesWithMode(ctx, ips, "443", probeModeHTTPS, false))
+	appendUnique(pickAllProbesWithMode(ctx, ips, "443", probeModeTCP, false))
+	return out
+}
+
+// PickGameProbe selects the single highest-priority game-region probe target
+// from ips, or returns "" if none respond.
 func PickGameProbe(ctx context.Context, ips []string) string {
-	if addr := pickProbeWithMode(ctx, ips, "80", probeModeHTTP, false); addr != "" {
-		return addr
+	probes := PickGameProbes(ctx, ips)
+	if len(probes) == 0 {
+		return ""
 	}
-	if addr := pickProbeWithMode(ctx, ips, "443", probeModeHTTPS, false); addr != "" {
-		return addr
-	}
-	return pickProbeWithMode(ctx, ips, "443", probeModeTCP, false)
+	return probes[0]
 }
 
 // PickHTTPKeepAliveProbe probes candidate public IPv4 addresses concurrently on
@@ -299,6 +422,14 @@ func checkHTTPKeepAlive(conn net.Conn, ip string, timeout time.Duration) bool {
 }
 
 func pickProbeWithMode(ctx context.Context, ips []string, port string, mode probeMode, allowLoopback bool) string {
+	all := pickAllProbesWithMode(ctx, ips, port, mode, allowLoopback)
+	if len(all) == 0 {
+		return ""
+	}
+	return all[0]
+}
+
+func pickAllProbesWithMode(ctx context.Context, ips []string, port string, mode probeMode, allowLoopback bool) []string {
 	seen := make(map[string]bool, len(ips))
 	cands := make([]string, 0, len(ips))
 	for _, raw := range ips {
@@ -317,7 +448,7 @@ func pickProbeWithMode(ctx context.Context, ips []string, port string, mode prob
 		cands = append(cands, s)
 	}
 	if len(cands) == 0 {
-		return ""
+		return nil
 	}
 
 	timeout := 600 * time.Millisecond
@@ -327,14 +458,19 @@ func pickProbeWithMode(ctx context.Context, ips []string, port string, mode prob
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	resCh := make(chan string, len(cands))
+	type probeOutcome struct {
+		addr string
+		rtt  time.Duration
+	}
+	resCh := make(chan probeOutcome, len(cands))
 	for _, ip := range cands {
 		go func(ip string) {
 			addr := net.JoinHostPort(ip, port)
+			start := time.Now()
 			d := net.Dialer{Timeout: timeout}
 			conn, err := d.DialContext(probeCtx, "tcp4", addr)
 			if err != nil {
-				resCh <- ""
+				resCh <- probeOutcome{}
 				return
 			}
 			switch mode {
@@ -342,7 +478,7 @@ func pickProbeWithMode(ctx context.Context, ips []string, port string, mode prob
 				if cerr := conn.Close(); cerr != nil {
 					_ = cerr
 				}
-				resCh <- addr
+				resCh <- probeOutcome{addr: addr, rtt: time.Since(start)}
 				return
 			case probeModeHTTPS:
 				tlsConn := tls.Client(conn, &tls.Config{
@@ -356,14 +492,14 @@ func pickProbeWithMode(ctx context.Context, ips []string, port string, mode prob
 					}
 				}()
 				if err := tlsConn.HandshakeContext(probeCtx); err != nil {
-					resCh <- ""
+					resCh <- probeOutcome{}
 					return
 				}
 				if !checkHTTPKeepAlive(tlsConn, ip, timeout) {
-					resCh <- ""
+					resCh <- probeOutcome{}
 					return
 				}
-				resCh <- addr
+				resCh <- probeOutcome{addr: addr, rtt: time.Since(start)}
 				return
 			default:
 				defer func() {
@@ -372,20 +508,25 @@ func pickProbeWithMode(ctx context.Context, ips []string, port string, mode prob
 					}
 				}()
 				if !checkHTTPKeepAlive(conn, ip, timeout) {
-					resCh <- ""
+					resCh <- probeOutcome{}
 					return
 				}
-				resCh <- addr
+				resCh <- probeOutcome{addr: addr, rtt: time.Since(start)}
 				return
 			}
 		}(ip)
 	}
 
+	var good []probeOutcome
 	for range cands {
-		if winner := <-resCh; winner != "" {
-			cancel()
-			return winner
+		if r := <-resCh; r.addr != "" {
+			good = append(good, r)
 		}
 	}
-	return ""
+	sort.Slice(good, func(i, j int) bool { return good[i].rtt < good[j].rtt })
+	out := make([]string, len(good))
+	for i, r := range good {
+		out[i] = r.addr
+	}
+	return out
 }

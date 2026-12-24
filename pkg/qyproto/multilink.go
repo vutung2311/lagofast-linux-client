@@ -56,6 +56,7 @@ type LinkSession struct {
 	hbMax      int
 	hbSentAt       time.Time
 	hbWaiting      bool
+	hbProbeCh      chan time.Duration
 	workingTCPPort uint32
 	workingTCPTLS  bool
 	hasWorkingTCP  bool
@@ -224,8 +225,16 @@ func (ls *LinkSession) readLoop() {
 		if msgType == CPLMsgHeartbeatAck {
 			ls.mu.Lock()
 			if ls.hbWaiting {
-				ls.rtt = time.Since(ls.hbSentAt)
+				rtt := time.Since(ls.hbSentAt)
+				ls.rtt = rtt
 				ls.hbWaiting = false
+				if ls.hbProbeCh != nil {
+					select {
+					case ls.hbProbeCh <- rtt:
+					default:
+					}
+					ls.hbProbeCh = nil
+				}
 			}
 			ls.missedHB = 0
 			if ls.state != LinkDown {
@@ -281,6 +290,45 @@ func (ls *LinkSession) SendHeartbeatNow() {
 
 	if err := ls.client.SendHeartbeat(); err != nil {
 		ls.markDown()
+	}
+}
+
+// ProbeHeartbeat sends a single CPL heartbeat frame and waits for the matching
+// HeartbeatAck, returning the measured round-trip duration.
+func (ls *LinkSession) ProbeHeartbeat(ctx context.Context) (time.Duration, error) {
+	ch := make(chan time.Duration, 1)
+	ls.mu.Lock()
+	if ls.closed || ls.state == LinkDown {
+		ls.mu.Unlock()
+		return 0, errors.New("qyproto: link session down")
+	}
+	ls.hbProbeCh = ch
+	ls.hbSentAt = time.Now()
+	ls.hbWaiting = true
+	ls.mu.Unlock()
+
+	if err := ls.client.SendHeartbeat(); err != nil {
+		ls.mu.Lock()
+		if ls.hbProbeCh == ch {
+			ls.hbProbeCh = nil
+		}
+		ls.mu.Unlock()
+		ls.markDown()
+		return 0, err
+	}
+
+	select {
+	case rtt := <-ch:
+		return rtt, nil
+	case <-ctx.Done():
+		ls.mu.Lock()
+		if ls.hbProbeCh == ch {
+			ls.hbProbeCh = nil
+		}
+		ls.mu.Unlock()
+		return 0, ctx.Err()
+	case <-ls.done:
+		return 0, errors.New("qyproto: link session closed")
 	}
 }
 

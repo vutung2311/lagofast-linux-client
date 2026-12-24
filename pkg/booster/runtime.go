@@ -768,11 +768,11 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 			}
 		}
 	}
-	probeAddr := goengine.PickGameProbe(runCtx, detectionIPs)
-	if probeAddr != "" {
-		logf("[LagoFast] E2E route probe target: %s\n", probeAddr)
+	probeAddrs := goengine.PickGameProbes(runCtx, detectionIPs)
+	if len(probeAddrs) > 0 {
+		logf("[LagoFast] E2E route probe targets: %v\n", probeAddrs)
 	} else {
-		logf("[LagoFast] No reachable game detection IP on :80/:443; skipping E2E route grading\n")
+		logf("[LagoFast] No reachable game detection IP on :80/:443; grading via UDP + CPL heartbeat\n")
 	}
 
 	engineCIDRs := combinedCIDRs
@@ -792,7 +792,7 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		// drop TCP payload over KCP (both KCP and KCP+TCPOverUDP time out with
 		// 0 bytes), so TCP flows must use DialDataTCP/DialDataTLS directly.
 		UseKCPForTCP: false,
-		ProbeAddr:    probeAddr,
+		ProbeAddrs:   probeAddrs,
 		CgroupPath:   scope.Path,
 		CIDRs:        engineCIDRs,
 		ExcludeIPs:   excludeIPs,

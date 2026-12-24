@@ -481,3 +481,52 @@ func TestKCPAdaptiveLossDuplication(t *testing.T) {
 		t.Fatalf("expected DupCount=1 after recovery to 0%% loss, got %d", a.DupCount())
 	}
 }
+
+func TestLinkSessionProbeHeartbeat(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		mt, _, err := ReadCPLFrame(conn)
+		if err != nil || mt != CPLMsgConnect {
+			return
+		}
+		ack := &ConnectAck{Type: 3, NodeID: 1, ConnectID: "hb-probe"}
+		_ = WriteCPLFrame(conn, CPLMsgConnectAck, ack.Marshal())
+		for {
+			t2, _, err := ReadCPLFrame(conn)
+			if err != nil || t2 == CPLMsgDisconnect {
+				return
+			}
+			if t2 == CPLMsgHeartbeat {
+				time.Sleep(10 * time.Millisecond)
+				_ = WriteCPLFrame(conn, CPLMsgHeartbeatAck, nil)
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cc, ack, err := DialControl(ctx, ln.Addr().String(), &Connect{Type: 1, Version: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := NewLinkSession(ln.Addr().String(), cc, ack)
+	defer ls.Close()
+
+	rtt, err := ls.ProbeHeartbeat(ctx)
+	if err != nil {
+		t.Fatalf("ProbeHeartbeat failed: %v", err)
+	}
+	if rtt < 8*time.Millisecond {
+		t.Fatalf("ProbeHeartbeat rtt = %v, want >= 8ms", rtt)
+	}
+}

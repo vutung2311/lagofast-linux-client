@@ -34,6 +34,7 @@ type Config struct {
 	BypassMark   int
 	UseKCPForTCP bool
 	ProbeAddr    string
+	ProbeAddrs   []string
 	CgroupPath   string
 	CIDRs        []string
 	ExcludeIPs   []string
@@ -225,8 +226,7 @@ func (e *Engine) failoverReconnect() *qyproto.LinkSession {
 }
 
 func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, error) {
-	probeHost, probePort, hasProbe := parseProbeAddr(e.cfg.ProbeAddr)
-	if !hasProbe || len(e.cfg.Links) <= 1 {
+	if len(e.cfg.Links) <= 1 {
 		var firstErr error
 		for i := range e.cfg.Links {
 			ls, err := e.dialLink(i)
@@ -245,6 +245,12 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 		return nil, firstErr
 	}
 
+	probeTargets := append([]string(nil), e.cfg.ProbeAddrs...)
+	if len(probeTargets) == 0 && e.cfg.ProbeAddr != "" {
+		probeTargets = []string{e.cfg.ProbeAddr}
+	}
+	preferredTargetIdx := 0
+
 	gradeLimit := len(e.cfg.Links)
 	if gradeLimit > 4 {
 		gradeLimit = 4
@@ -254,12 +260,13 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 		origIdx int
 		target  LinkTarget
 		grade   RouteGrade
+		score   float64
 		ok      bool
 	}
 	results := make([]gradedCandidate, 0, gradeLimit)
 	var (
-		lastLS  *qyproto.LinkSession
-		lastIdx = -1
+		lastLS   *qyproto.LinkSession
+		lastIdx  = -1
 		firstErr error
 	)
 
@@ -287,23 +294,72 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 		lastLS = ls
 		lastIdx = i
 
-		grade, gerr := gradeLinkE2E(ctx, ls, e.cfg.ZoneFlag, probeHost, probePort, 5)
-		if gerr != nil {
-			e.logf("[GoEngine] Route grade %s (%d hops): probe failed (%v)\n", t.EntryAddr, len(t.Hops), gerr)
-			results = append(results, gradedCandidate{origIdx: i, target: t})
-			continue
+		var (
+			primaryGrade RouteGrade
+			primaryKind  string
+			usedHost     string
+			primaryOK    bool
+			lastE2EErr   error
+		)
+		// Try the preferred target first so links compare apples-to-apples,
+		// falling back to backup targets if a single target hiccups.
+		for offset := 0; offset < len(probeTargets); offset++ {
+			tIdx := (preferredTargetIdx + offset) % len(probeTargets)
+			host, port, ok := parseProbeAddr(probeTargets[tIdx])
+			if !ok {
+				continue
+			}
+			g, gerr := gradeLinkE2E(ctx, ls, e.cfg.ZoneFlag, host, port, 5)
+			if gerr != nil {
+				lastE2EErr = gerr
+				continue
+			}
+			primaryGrade = g
+			primaryKind = "e2e"
+			usedHost = host
+			primaryOK = true
+			if i == 0 {
+				preferredTargetIdx = tIdx
+			}
+			break
 		}
-		e.logf("[GoEngine] Route grade %s (%d hops): p50=%.1fms p95=%.1fms jit=%.1fms loss=%.0f%% score=%.1f\n",
-			t.EntryAddr, len(t.Hops), grade.P50Ms, grade.P95Ms, grade.JitterMs, grade.LossRate*100, grade.ScoreMs)
-		results = append(results, gradedCandidate{origIdx: i, target: t, grade: grade, ok: true})
+
+		if !primaryOK {
+			hbGrade, hberr := gradeLinkHeartbeat(ctx, ls, 5)
+			if hberr != nil {
+				e.logf("[GoEngine] Route grade %s (%d hops): e2e=%v hb=%v\n", t.EntryAddr, len(t.Hops), lastE2EErr, hberr)
+				results = append(results, gradedCandidate{origIdx: i, target: t})
+				continue
+			}
+			primaryGrade = hbGrade
+			primaryKind = "hb"
+		}
+
+		udpDstIP := usedHost
+		if udpDstIP == "" {
+			if h, _, err := net.SplitHostPort(t.EntryAddr); err == nil {
+				udpDstIP = h
+			}
+		}
+		udpGrade, udpErr := gradeLinkUDP(ctx, ls, e.cfg.ZoneFlag, udpDstIP, 3)
+		udpOK := udpErr == nil
+		finalScore := CombineRouteGrades(primaryGrade, udpGrade, udpOK)
+
+		udpDesc := "fail(+50)"
+		if udpOK {
+			udpDesc = fmt.Sprintf("p50=%.1fms/jit=%.1fms/loss=%.0f%%", udpGrade.P50Ms, udpGrade.JitterMs, udpGrade.LossRate*100)
+		}
+		e.logf("[GoEngine] Route grade %s (%d hops): %s=%.1fms p95=%.1fms jit=%.1fms loss=%.0f%% udp=%s score=%.1f\n",
+			t.EntryAddr, len(t.Hops), primaryKind, primaryGrade.P50Ms, primaryGrade.P95Ms, primaryGrade.JitterMs, primaryGrade.LossRate*100, udpDesc, finalScore)
+		results = append(results, gradedCandidate{origIdx: i, target: t, grade: primaryGrade, score: finalScore, ok: true})
 	}
 
 	sort.SliceStable(results, func(i, j int) bool {
 		if results[i].ok != results[j].ok {
 			return results[i].ok
 		}
-		if results[i].ok && results[i].grade.ScoreMs != results[j].grade.ScoreMs {
-			return results[i].grade.ScoreMs < results[j].grade.ScoreMs
+		if results[i].ok && results[i].score != results[j].score {
+			return results[i].score < results[j].score
 		}
 		return results[i].origIdx < results[j].origIdx
 	})
@@ -311,11 +367,13 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 	reordered := make([]LinkTarget, 0, len(e.cfg.Links))
 	winnerOrigIdx := -1
 	var winnerGrade RouteGrade
+	var winnerScore float64
 	winnerGraded := false
 	for _, r := range results {
 		if len(reordered) == 0 {
 			winnerOrigIdx = r.origIdx
 			winnerGrade = r.grade
+			winnerScore = r.score
 			winnerGraded = r.ok
 		}
 		reordered = append(reordered, r.target)
@@ -327,7 +385,7 @@ func (e *Engine) selectBestLink(ctx context.Context) (*qyproto.LinkSession, erro
 
 	if winnerGraded {
 		e.logf("[GoEngine] Selected best graded route: %s (score=%.1f, p50=%.1fms, p95=%.1fms, jit=%.1fms)\n",
-			e.cfg.Links[0].EntryAddr, winnerGrade.ScoreMs, winnerGrade.P50Ms, winnerGrade.P95Ms, winnerGrade.JitterMs)
+			e.cfg.Links[0].EntryAddr, winnerScore, winnerGrade.P50Ms, winnerGrade.P95Ms, winnerGrade.JitterMs)
 	}
 
 	// Keep the last-dialed session open if it won; otherwise close it and dial index 0.
