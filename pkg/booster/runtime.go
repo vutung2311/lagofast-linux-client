@@ -788,10 +788,9 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 		GameID:       strconv.Itoa(opts.GameID),
 		ZoneFlag:     zoneFlag,
 		BypassMark:   bypassMark,
-		// Live probe-go verified LagoFast's UDP relay ports return DataAck but
-		// drop TCP payload over KCP (both KCP and KCP+TCPOverUDP time out with
-		// 0 bytes), so TCP flows must use DialDataTCP/DialDataTLS directly.
-		UseKCPForTCP: false,
+		// Verified live via probe-go using arm64 1.36.1 MultiLinkUdpOverTcp wire
+		// format (DataVerXOR7, DstProtoType=2, KCPFully=true, rev(conv), 11B 0xc0 hdr).
+		UseKCPForTCP: true,
 		ProbeAddrs:   probeAddrs,
 		CgroupPath:   scope.Path,
 		CIDRs:        engineCIDRs,

@@ -286,19 +286,18 @@ func runProbeGo(client *api.Client, session *model.UserSession, args []string) {
 			}
 		}
 
-		fmt.Printf("Probing pure-Go KCP-over-UDP HTTP (26-byte ikcp) -> %s (area=%s)...\n", udpAddr, zoneFlag)
-		probeKCPHTTP := func(label, dstIP string, dstPort uint32, tcpOverUDP bool) bool {
+		fmt.Printf("Probing pure-Go KCP-over-UDP HTTP (26-byte ikcp, arm64 MultiLinkUdpOverTcp) -> %s (area=%s)...\n", udpAddr, zoneFlag)
+		probeKCPHTTP := func(label, dstIP string, dstPort uint32) bool {
 			kctx, kcancel := context.WithTimeout(context.Background(), 4*time.Second)
 			kconn, kack, kerr := qyproto.DialDataKCP(kctx, udpAddr, &qyproto.DataOption{
-				ConnectID:  ack.ConnectID,
-				Token:      ack.ConfigInfo.DataToken,
-				SrcIP:      "10.10.10.2",
-				SrcPort:    45679,
-				DstIP:      dstIP,
-				DstPort:    dstPort,
-				MTU:        ack.ConfigInfo.MTU,
-				Area:       zoneFlag,
-				TCPOverUDP: tcpOverUDP,
+				ConnectID: ack.ConnectID,
+				Token:     ack.ConfigInfo.DataToken,
+				SrcIP:     "10.10.10.2",
+				SrcPort:   45680,
+				DstIP:     dstIP,
+				DstPort:   dstPort,
+				MTU:       ack.ConfigInfo.MTU,
+				Area:      zoneFlag,
 			})
 			kcancel()
 			if kerr != nil {
@@ -310,8 +309,8 @@ func runProbeGo(client *api.Client, session *model.UserSession, args []string) {
 			}
 			defer kconn.Close()
 			if kack != nil && kack.Option != nil {
-				fmt.Printf("  %s ack: kcp=%v conv=%#x tcp_over_udp=%v kcp_fully=%v mtu=%d\n",
-					label, kack.Option.KCP, kack.Option.KCPConv, kack.Option.TCPOverUDP, kack.Option.KCPFully, kack.Option.MTU)
+				fmt.Printf("  %s ack: kcp=%v kcp_fully=%v dst_proto=%d conv=%#x mtu=%d\n",
+					label, kack.Option.KCP, kack.Option.KCPFully, kack.Option.DstProtoType, kack.Option.KCPConv, kack.Option.MTU)
 			}
 			_ = kconn.SetDeadline(time.Now().Add(4 * time.Second))
 			req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", dstIP)
@@ -327,12 +326,6 @@ func runProbeGo(client *api.Client, session *model.UserSession, args []string) {
 			fmt.Printf("  %s_SUCCESS (%s:%d): %s\n", label, dstIP, dstPort, strings.TrimSpace(line))
 			return true
 		}
-		if !probeKCPHTTP("KCP_HTTP_WWM", "8.221.198.190", 80, false) {
-			if !probeKCPHTTP("KCP_TCPOVERUDP_WWM", "8.221.198.190", 80, true) {
-				if !probeKCPHTTP("KCP_HTTP_CF", "1.1.1.1", 80, false) {
-					probeKCPHTTP("KCP_TCPOVERUDP_CF", "1.1.1.1", 80, true)
-				}
-			}
-		}
+		probeKCPHTTP("KCP_HTTP_SG", "47.237.15.127", 80)
 	}
 }

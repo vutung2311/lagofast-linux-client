@@ -536,26 +536,27 @@ func (e *Engine) dialRelayTCP(ctx context.Context, opt *qyproto.DataOption) (net
 	defer cancel()
 
 	type raceResult struct {
-		conn net.Conn
-		err  error
+		conn  net.Conn
+		proto string
+		err   error
 	}
 	resCh := make(chan raceResult, 2)
 
 	go func() {
 		conn, _, _, err := e.pool.DialDataTCP(raceCtx, opt)
 		if err != nil || conn == nil {
-			resCh <- raceResult{err: err}
+			resCh <- raceResult{proto: "tcp", err: err}
 			return
 		}
-		resCh <- raceResult{conn: conn}
+		resCh <- raceResult{conn: conn, proto: "tcp"}
 	}()
 	go func() {
 		conn, _, _, err := e.pool.DialDataKCP(raceCtx, opt)
 		if err != nil || conn == nil {
-			resCh <- raceResult{err: err}
+			resCh <- raceResult{proto: "kcp", err: err}
 			return
 		}
-		resCh <- raceResult{conn: conn}
+		resCh <- raceResult{conn: conn, proto: "kcp"}
 	}()
 
 	var lastErr error
@@ -563,6 +564,7 @@ func (e *Engine) dialRelayTCP(ctx context.Context, opt *qyproto.DataOption) (net
 		r := <-resCh
 		if r.err == nil && r.conn != nil {
 			cancel()
+			e.logf("[GoEngine] TCP %s:%d via %s", opt.DstIP, opt.DstPort, r.proto)
 			// Drain and close the losing leg asynchronously so it never leaks an fd.
 			if i == 0 {
 				go func() {

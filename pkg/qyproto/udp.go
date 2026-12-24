@@ -65,6 +65,12 @@ type UDPSession struct {
 // DataVerPlain (0x01) matching HopTunnelUdp::sendConnectData (retrying every
 // 400ms until ctx expires), and waits for a valid DataAck response.
 func DialDataUDP(ctx context.Context, addr string, opt *DataOption) (*UDPSession, *DataAck, error) {
+	return DialDataUDPVers(ctx, addr, DataVerPlain, opt)
+}
+
+// DialDataUDPVers connects over UDP4 to addr, sends DataOption framed with ver
+// (e.g. DataVerPlain or DataVerXOR7), and waits for a valid DataAck response.
+func DialDataUDPVers(ctx context.Context, addr string, ver byte, opt *DataOption) (*UDPSession, *DataAck, error) {
 	if opt == nil {
 		return nil, nil, errors.New("qyproto: nil DataOption")
 	}
@@ -79,7 +85,7 @@ func DialDataUDP(ctx context.Context, addr string, opt *DataOption) (*UDPSession
 		return nil, nil, fmt.Errorf("qyproto: unexpected UDP conn type %T", raw)
 	}
 
-	frame, err := EncodeDataFrame(DataVerPlain, opt.Marshal())
+	frame, err := EncodeDataFrame(ver, opt.Marshal())
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, err

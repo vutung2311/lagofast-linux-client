@@ -9,6 +9,7 @@ import (
 	"math/bits"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -65,7 +66,8 @@ func (s *kcpSegment) encode(dst []byte) []byte {
 	binary.LittleEndian.PutUint32(dst[10:14], s.ts)
 	binary.LittleEndian.PutUint32(dst[14:18], s.sn)
 	binary.LittleEndian.PutUint32(dst[18:22], s.una)
-	binary.LittleEndian.PutUint32(dst[22:26], uint32(len(s.data)))
+	binary.LittleEndian.PutUint16(dst[22:24], uint16(len(s.data)))
+	binary.BigEndian.PutUint16(dst[24:26], uint16(s.xmit))
 	return dst[kcpOverhead:]
 }
 
@@ -148,6 +150,12 @@ func NewKCP(conv uint32, output func([]byte)) *KCP {
 		outBuf:   make([]byte, (kcpMTUDef+kcpOverhead)*3),
 	}
 	return k
+}
+
+// SetStreamID sets the 16-bit QyProxy stream_id field written at bytes [4:6]
+// of the 26-byte ikcp segment header.
+func (k *KCP) SetStreamID(sid uint16) {
+	k.streamID = sid
 }
 
 // NoDelay configures fast-retransmit and nodelay behavior matching ikcp_nodelay.
@@ -464,7 +472,7 @@ func (k *KCP) Input(data []byte) int {
 		ts := binary.LittleEndian.Uint32(data[10:14])
 		sn := binary.LittleEndian.Uint32(data[14:18])
 		una := binary.LittleEndian.Uint32(data[18:22])
-		length := binary.LittleEndian.Uint32(data[22:26])
+		length := uint32(binary.LittleEndian.Uint16(data[22:24]))
 		data = data[kcpOverhead:]
 		if uint32(len(data)) < length {
 			return -2
@@ -817,15 +825,25 @@ func clampInt32(v, lo, hi int32) int32 {
 	return v
 }
 
+const (
+	kcpMaxWriteChunk   = 1200
+	kcpMultiLinkTag    = 0xc0
+	kcpMultiLinkHdrLen = 11
+)
+
+var multiLinkSessionSeq atomic.Uint32
+
 // KCPConn wraps a UDPSession and a KCP state machine into a net.Conn.
 type KCPConn struct {
 	udp *UDPSession
 	kcp *KCP
 
-	mu       sync.Mutex
-	closed   bool
-	readDead time.Time
-	leftover []byte
+	mu        sync.Mutex
+	closed    bool
+	remoteEOF bool
+	sendSeq   uint32
+	readDead  time.Time
+	leftover  []byte
 
 	readCh chan struct{}
 	done   chan struct{}
@@ -833,14 +851,25 @@ type KCPConn struct {
 	wg     sync.WaitGroup
 }
 
-// DialDataKCP opens a UDP data tunnel with KCP enabled, tunes KCP for
-// low-latency gaming, and starts background update/read goroutines.
+// DialDataKCP opens a UDP data tunnel with KCP enabled using the verified
+// arm64 MultiLinkUdpOverTcp wire format, tunes KCP for low-latency gaming,
+// and starts background update/read goroutines.
 func DialDataKCP(ctx context.Context, addr string, opt *DataOption) (*KCPConn, *DataAck, error) {
 	if opt == nil {
 		return nil, nil, errors.New("qyproto: nil DataOption")
 	}
 	cloned := *opt
 	cloned.KCP = true
+	cloned.KCPFully = true
+	cloned.DstProtoType = 2
+	cloned.TCPOverUDP = false
+	if cloned.MultiLinkDataSessionID == 0 {
+		sid := multiLinkSessionSeq.Add(1)
+		if sid == 0 {
+			sid = multiLinkSessionSeq.Add(1)
+		}
+		cloned.MultiLinkDataSessionID = sid
+	}
 	if cloned.KCPConv == 0 {
 		var b [4]byte
 		_, _ = rand.Read(b[:])
@@ -850,7 +879,7 @@ func DialDataKCP(ctx context.Context, addr string, opt *DataOption) (*KCPConn, *
 		}
 	}
 
-	udp, ack, err := DialDataUDP(ctx, addr, &cloned)
+	udp, ack, err := DialDataUDPVers(ctx, addr, DataVerXOR7, &cloned)
 	if err != nil {
 		return nil, ack, err
 	}
@@ -865,13 +894,14 @@ func DialDataKCP(ctx context.Context, addr string, opt *DataOption) (*KCPConn, *
 		readCh: make(chan struct{}, 1),
 		done:   make(chan struct{}),
 	}
-	// libproxy.so 2.6.3 (0x4929a4: rev w1, w8) passes the 32-bit byte-swapped
-	// DataOption.KCPConv into ikcp_create.
+	// MultiLinkUdpOverTcp::initial executes rev(conv) before ikcp_create_proxy.
 	c.kcp = NewKCP(bits.ReverseBytes32(conv), func(pkt []byte) {
 		_, _ = udp.WriteRaw(pkt)
 	})
-	c.kcp.NoDelay(1, 10, 2, 1)
-	c.kcp.WndSize(128, 128)
+	c.kcp.SetStreamID(0)
+	// Match KcpUdpClient::initialTCP tuning: nodelay=1, interval=10, resend=3, nc=1, wnd=1024x1024.
+	c.kcp.NoDelay(1, 10, 3, 1)
+	c.kcp.WndSize(1024, 1024)
 	c.kcp.SetMTU(1300)
 	c.kcp.Update(nowMS())
 
@@ -932,6 +962,10 @@ func (c *KCPConn) readLoop() {
 		c.mu.Lock()
 		if !c.closed {
 			c.kcp.Input(buf[:n])
+			if len(c.kcp.ackList) > 0 {
+				c.kcp.Update(nowMS())
+				c.kcp.Flush()
+			}
 			if c.kcp.PeekSize() >= 0 {
 				c.notifyRead()
 			}
@@ -953,24 +987,53 @@ func (c *KCPConn) Read(p []byte) (int, error) {
 			c.mu.Unlock()
 			return n, nil
 		}
+		if c.remoteEOF {
+			c.mu.Unlock()
+			return 0, io.EOF
+		}
 		if sz := c.kcp.PeekSize(); sz >= 0 {
-			if sz <= len(p) {
-				n := c.kcp.Recv(p)
+			tmp := make([]byte, sz)
+			n := c.kcp.Recv(tmp)
+			if n < 0 {
 				c.mu.Unlock()
-				if n >= 0 {
-					return n, nil
-				}
-			} else {
-				tmp := make([]byte, sz)
-				n := c.kcp.Recv(tmp)
-				if n >= 0 {
-					copied := copy(p, tmp[:n])
-					c.leftover = tmp[copied:n]
-					c.mu.Unlock()
-					return copied, nil
-				}
-				c.mu.Unlock()
+				continue
 			}
+			msg := tmp[:n]
+			if len(msg) >= kcpMultiLinkHdrLen && msg[0] == kcpMultiLinkTag {
+				payload := msg[kcpMultiLinkHdrLen:]
+				if len(payload) == 0 {
+					c.mu.Unlock()
+					continue
+				}
+				copied := copy(p, payload)
+				if copied < len(payload) {
+					c.leftover = payload[copied:]
+				}
+				c.mu.Unlock()
+				return copied, nil
+			}
+			if len(msg) >= DataHeaderSize && msg[0] == DataMagic0 && msg[1] == DataMagic1 && msg[2] == DataMagic2 {
+				bodyLen := int(binary.BigEndian.Uint16(msg[4:6]))
+				if bodyLen > len(msg)-DataHeaderSize {
+					bodyLen = len(msg) - DataHeaderSize
+				}
+				body := msg[DataHeaderSize : DataHeaderSize+bodyLen]
+				XORCPLDataPayload(msg[3], msg[4], msg[5], body)
+				var ack DataAck
+				if uerr := ack.Unmarshal(body); uerr == nil && ack.Error != nil && ack.Error.Code != 0 {
+					c.remoteEOF = true
+					c.mu.Unlock()
+					return 0, io.EOF
+				}
+				c.mu.Unlock()
+				continue
+			}
+			copied := copy(p, msg)
+			if copied < len(msg) {
+				c.leftover = msg[copied:]
+			}
+			c.mu.Unlock()
+			return copied, nil
 		}
 		if c.closed {
 			c.mu.Unlock()
@@ -1014,8 +1077,20 @@ func (c *KCPConn) Write(p []byte) (int, error) {
 	if c.closed {
 		return 0, net.ErrClosed
 	}
-	if rc := c.kcp.Send(p); rc < 0 {
-		return 0, errors.New("qyproto: KCP send failed")
+	for rem := p; len(rem) > 0; {
+		chunk := rem
+		if len(chunk) > kcpMaxWriteChunk {
+			chunk = rem[:kcpMaxWriteChunk]
+		}
+		frame := make([]byte, kcpMultiLinkHdrLen+len(chunk))
+		frame[0] = kcpMultiLinkTag
+		binary.BigEndian.PutUint32(frame[1:5], c.sendSeq)
+		copy(frame[kcpMultiLinkHdrLen:], chunk)
+		c.sendSeq++
+		if rc := c.kcp.Send(frame); rc < 0 {
+			return 0, errors.New("qyproto: KCP send failed")
+		}
+		rem = rem[len(chunk):]
 	}
 	c.kcp.Update(nowMS())
 	c.kcp.Flush()

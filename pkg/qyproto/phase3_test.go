@@ -3,6 +3,7 @@ package qyproto
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/rand"
 	"net"
@@ -528,5 +529,61 @@ func TestLinkSessionProbeHeartbeat(t *testing.T) {
 	}
 	if rtt < 8*time.Millisecond {
 		t.Fatalf("ProbeHeartbeat rtt = %v, want >= 8ms", rtt)
+	}
+}
+
+func TestDataOptionKCPAndDstProtoRoundTrip(t *testing.T) {
+	orig := DataOption{
+		ConnectID:              "cid-1",
+		KCP:                    true,
+		KCPFully:               true,
+		KCPConv:                0xc0f3ab61,
+		KCPTunnelExtend:        true,
+		DstProtoType:           2,
+		MultiLinkDataSessionID: 42,
+	}
+	raw := orig.Marshal()
+	var got DataOption
+	if err := got.Unmarshal(raw); err != nil {
+		t.Fatalf("DataOption.Unmarshal failed: %v", err)
+	}
+	if !got.KCPTunnelExtend || got.DstProtoType != 2 || !got.KCPFully || got.KCPConv != orig.KCPConv || got.MultiLinkDataSessionID != 42 {
+		t.Fatalf("round-trip mismatch: got=%+v want=%+v", got, orig)
+	}
+}
+
+func TestKCPHeader26ByteLenWithXmitCounter(t *testing.T) {
+	// Live wire packet layout from arm64 1.36.1 relay:
+	// [0:4]=conv LE, [4:6]=stream_id LE, [6]=cmd(81), [7]=frg, [8:10]=wnd LE,
+	// [10:14]=ts LE, [14:18]=sn LE, [18:22]=una LE, [22:24]=len LE, [24:26]=xmit BE.
+	const conv uint32 = 0x61abf3c0
+	payload := append([]byte{kcpMultiLinkTag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, []byte("HTTP/1.1 404 Not Found\r\n")...)
+	pkt := make([]byte, kcpOverhead+len(payload))
+	binary.LittleEndian.PutUint32(pkt[0:4], conv)
+	binary.LittleEndian.PutUint16(pkt[4:6], 0)
+	pkt[6] = kcpCmdPush
+	pkt[7] = 0
+	binary.LittleEndian.PutUint16(pkt[8:10], 1024)
+	binary.LittleEndian.PutUint32(pkt[10:14], 12345)
+	binary.LittleEndian.PutUint32(pkt[14:18], 0)
+	binary.LittleEndian.PutUint32(pkt[18:22], 1)
+	binary.LittleEndian.PutUint16(pkt[22:24], uint16(len(payload)))
+	binary.BigEndian.PutUint16(pkt[24:26], 2) // non-zero resend counter must not corrupt len
+	copy(pkt[kcpOverhead:], payload)
+
+	k := NewKCP(conv, func([]byte) {})
+	if rc := k.Input(pkt); rc != 0 {
+		t.Fatalf("KCP.Input returned %d, want 0", rc)
+	}
+	sz := k.PeekSize()
+	if sz != len(payload) {
+		t.Fatalf("PeekSize = %d, want %d", sz, len(payload))
+	}
+	got := make([]byte, sz)
+	if n := k.Recv(got); n != len(payload) {
+		t.Fatalf("Recv = %d, want %d", n, len(payload))
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("Recv payload mismatch: got=%q want=%q", got, payload)
 	}
 }

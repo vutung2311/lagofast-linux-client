@@ -33,6 +33,8 @@ type DataOption struct {
 	UDPTunnelOverKCP       bool   // field 26
 	UDPTunnelOverQUIC      bool   // field 27
 	DstHostType            uint32 // field 28
+	KCPTunnelExtend        bool   // field 31
+	DstProtoType           uint32 // field 33
 }
 
 func (m *DataOption) Marshal() []byte {
@@ -68,6 +70,8 @@ func (m *DataOption) Marshal() []byte {
 	b = appendBoolField(b, 26, m.UDPTunnelOverKCP)
 	b = appendBoolField(b, 27, m.UDPTunnelOverQUIC)
 	b = appendUint32Field(b, 28, m.DstHostType)
+	b = appendBoolField(b, 31, m.KCPTunnelExtend)
+	b = appendUint32Field(b, 33, m.DstProtoType)
 	return b
 }
 
@@ -274,6 +278,20 @@ func (m *DataOption) Unmarshal(b []byte) error {
 				return err
 			}
 			m.DstHostType = uint32(v)
+			b = b[vn:]
+		case 31:
+			v, vn, err := consumeVarint(b)
+			if err != nil {
+				return err
+			}
+			m.KCPTunnelExtend = v != 0
+			b = b[vn:]
+		case 33:
+			v, vn, err := consumeVarint(b)
+			if err != nil {
+				return err
+			}
+			m.DstProtoType = uint32(v)
 			b = b[vn:]
 		default:
 			sn, err := skipField(b, wt)
