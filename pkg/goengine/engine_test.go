@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"syscall"
@@ -229,6 +231,49 @@ func TestPickHTTPKeepAliveProbe(t *testing.T) {
 	want := "127.0.0.1:" + okPort
 	if got := pickHTTPKeepAliveProbePort(context.Background(), []string{"127.0.0.1"}, okPort, true); got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestPickGameProbeTLSAndTCPFallback(t *testing.T) {
+	// HTTPS keep-alive probe succeeds on local TLS server.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer tlsSrv.Close()
+	tlsHost, tlsPort, err := net.SplitHostPort(strings.TrimPrefix(tlsSrv.URL, "https://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pickProbeWithMode(context.Background(), []string{tlsHost}, tlsPort, probeModeHTTPS, true); got != net.JoinHostPort(tlsHost, tlsPort) {
+		t.Fatalf("HTTPS keep-alive probe got %q, want %s:%s", got, tlsHost, tlsPort)
+	}
+
+	// Plain TCP listener rejects TLS but passes TCP-connect fallback.
+	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+	rawPort := strconv.Itoa(rawLn.Addr().(*net.TCPAddr).Port)
+	go func() {
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	if got := pickProbeWithMode(context.Background(), []string{"127.0.0.1"}, rawPort, probeModeHTTPS, true); got != "" {
+		t.Fatalf("HTTPS probe should fail on raw TCP listener, got %q", got)
+	}
+	if got := pickProbeWithMode(context.Background(), []string{"127.0.0.1"}, rawPort, probeModeTCP, true); got != "127.0.0.1:"+rawPort {
+		t.Fatalf("TCP fallback probe got %q, want 127.0.0.1:%s", got, rawPort)
+	}
+
+	// PickGameProbe must return "" (never fall back to 1.1.1.1:80) when no public candidate is given.
+	if got := PickGameProbe(context.Background(), []string{"127.0.0.1", "10.0.0.1"}); got != "" {
+		t.Fatalf("PickGameProbe returned %q, want empty string", got)
 	}
 }
 

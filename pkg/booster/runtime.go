@@ -768,11 +768,12 @@ func Start(ctx context.Context, opts Options) (*ActiveTunnel, error) {
 			}
 		}
 	}
-	probeAddr := goengine.PickHTTPKeepAliveProbe(runCtx, detectionIPs)
-	if probeAddr == "" {
-		probeAddr = "1.1.1.1:80"
+	probeAddr := goengine.PickGameProbe(runCtx, detectionIPs)
+	if probeAddr != "" {
+		logf("[LagoFast] E2E route probe target: %s\n", probeAddr)
+	} else {
+		logf("[LagoFast] No reachable game detection IP on :80/:443; skipping E2E route grading\n")
 	}
-	logf("[LagoFast] E2E route probe target: %s\n", probeAddr)
 
 	engineCIDRs := combinedCIDRs
 	if scope.Enabled() {
