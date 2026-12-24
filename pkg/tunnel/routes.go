@@ -295,14 +295,3 @@ func RemoveActiveSubnets(path string) {
 	}
 	_ = os.Remove(path)
 }
-
-// BuildGameConfig constructs customProfile.qyproxy_game_config, merging any
-// server-supplied settings, optionally enabling KCP + adaptive packet
-// duplication, and pinning client-safety overrides.
-func BuildGameConfig(acctCustom map[string]interface{}, kcpEnabled bool) map[string]interface{} {
-	mode := KCPModeOff
-	if kcpEnabled {
-		mode = KCPModeAuto
-	}
-	return BuildGameConfigWithKCP(acctCustom, KCPConfig{Mode: mode})
-}

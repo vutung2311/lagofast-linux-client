@@ -34,6 +34,8 @@ func TestBuildNFTRulesScopedAndUnscoped(t *testing.T) {
 		`socket cgroupv2 level 1 "lagofast.slice"`,
 		"47.84.0.0/16",
 		"redirect to :18080",
+		"chain output_tcp_reset_leaked",
+		"ct status & dnat == 0 reject with tcp reset",
 		"tproxy ip to 127.0.0.1:18081 accept",
 	} {
 		if !strings.Contains(scoped, want) {
@@ -47,6 +49,9 @@ func TestBuildNFTRulesScopedAndUnscoped(t *testing.T) {
 	unscoped := BuildNFTRules(RedirectConfig{TCPPort: 19000, UDPPort: 19001})
 	if strings.Contains(unscoped, "cgroupv2") {
 		t.Fatalf("unscoped rules should not contain cgroupv2 match:\n%s", unscoped)
+	}
+	if strings.Contains(unscoped, "output_tcp_reset_leaked") {
+		t.Fatalf("unscoped rules should not contain output_tcp_reset_leaked:\n%s", unscoped)
 	}
 	if !strings.Contains(unscoped, "redirect to :19000") || !strings.Contains(unscoped, "tproxy ip to 127.0.0.1:19001") {
 		t.Fatalf("unscoped rules missing redirect/tproxy targets:\n%s", unscoped)

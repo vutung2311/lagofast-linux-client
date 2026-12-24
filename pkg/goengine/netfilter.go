@@ -113,6 +113,21 @@ func BuildNFTRules(cfg RedirectConfig) string {
 	}
 	b.WriteString("    }\n")
 
+	// Reset pre-existing or leaked direct TCP sockets from the scoped cgroup/CIDRs
+	// (e.g. opened before VPN connect or during a reconnect gap) so the game
+	// reconnects through output_tcp -> goengine.
+	if cg != "" || len(cidrs) > 0 {
+		b.WriteString("    chain output_tcp_reset_leaked {\n")
+		b.WriteString("        type filter hook output priority filter; policy accept;\n")
+		writeExclusions()
+		if len(cidrs) > 0 {
+			b.WriteString(fmt.Sprintf("        %sip daddr { %s } ip protocol tcp ct status & dnat == 0 reject with tcp reset\n", cg, strings.Join(cidrs, ", ")))
+		} else {
+			b.WriteString(fmt.Sprintf("        %sip protocol tcp ct status & dnat == 0 reject with tcp reset\n", cg))
+		}
+		b.WriteString("    }\n")
+	}
+
 	b.WriteString("    chain output_udp {\n")
 	b.WriteString("        type route hook output priority mangle; policy accept;\n")
 	writeExclusions()

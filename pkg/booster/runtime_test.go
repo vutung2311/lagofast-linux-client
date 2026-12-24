@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/lagofast/lagofast-vpn/pkg/procscope"
-	"github.com/lagofast/lagofast-vpn/pkg/tunnel"
 )
 
 func TestParseCaptureMode(t *testing.T) {
@@ -58,70 +57,6 @@ func TestResolveCaptureMatcherPresetsAndOverrides(t *testing.T) {
 	}
 	if !custom.Match(procscope.Process{Argv: []string{"bash", "/games/cs2/cs2.sh"}}) {
 		t.Fatal("custom matcher did not match launch script path")
-	}
-}
-
-func TestBuildTunnelConfig(t *testing.T) {
-	cfg := BuildTunnelConfig(TunnelConfigParams{
-		NodeIP:      "150.109.94.71",
-		NodePort:    9993,
-		GroupID:     320,
-		Token:       "tok-1",
-		AccountName: "acct",
-		PlainPwd:    "secret",
-		ZoneID:      45983,
-		ZoneFlag:    "sg",
-		TunName:     "lagofast0",
-		GameID:      54758,
-		KCP:         true,
-		MultiLinks: []map[string]interface{}{
-			{"server": "216.133.159.134", "port": 22565},
-		},
-	})
-
-	srv := cfg["server"].(map[string]interface{})
-	if srv["address"] != "150.109.94.71" || srv["port"] != 9993 {
-		t.Fatalf("unexpected server config: %+v", srv)
-	}
-	client := cfg["client"].(map[string]interface{})
-	if client["group_id"] != "320" || client["enableLwip"] != true || client["tunId"] != "lagofast0" {
-		t.Fatalf("unexpected client config: %+v", client)
-	}
-	if _, ok := cfg["multiLink"]; !ok {
-		t.Fatal("expected multiLink key when MultiLinks provided")
-	}
-	customProfile := cfg["customProfile"].(map[string]interface{})
-	gc := customProfile["qyproxy_game_config"].(map[string]interface{})
-	if gc["enableKcp"] != true || gc["turnOnKcpTunnelForce"] != true {
-		t.Fatalf("expected enableKcp=true and turnOnKcpTunnelForce=true, got %+v", gc)
-	}
-
-	forceCfg := BuildTunnelConfig(TunnelConfigParams{
-		NodeIP:       "1.2.3.4",
-		NodePort:     9993,
-		GameID:       1,
-		KCPMode:      tunnel.KCPModeForce,
-		KCPTunnels:   4,
-		TCPMultipath: tunnel.TCPMultipathDual,
-	})
-	forceGC := forceCfg["customProfile"].(map[string]interface{})["qyproxy_game_config"].(map[string]interface{})
-	if forceGC["tunnelCount"] != 4 {
-		t.Fatalf("expected tunnelCount=4, got %v", forceGC["tunnelCount"])
-	}
-	if forceGC["kcpDupRulers"].(map[string]interface{})["fixedDup"] != 1 {
-		t.Fatalf("expected fixedDup=1 for KCPModeForce, got %+v", forceGC["kcpDupRulers"])
-	}
-	if forceGC["nodelay"] != true {
-		t.Fatalf("expected nodelay=true, got %+v", forceGC)
-	}
-	ht := forceGC["hop_tcp_session"].(map[string]interface{})
-	if ht["tcp_session_size"] != 2 || ht["udp_session_size"] != 1 {
-		t.Fatalf("expected hop_tcp_session={2,1} for dual, got %+v", ht)
-	}
-
-	noMH := BuildTunnelConfig(TunnelConfigParams{NodeIP: "1.2.3.4", NodePort: 9993, GameID: 1, KCP: false})
-	if _, ok := noMH["multiLink"]; ok {
-		t.Fatal("expected multiLink omitted when MultiLinks empty")
 	}
 }
 

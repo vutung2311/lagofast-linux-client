@@ -46,7 +46,7 @@ type Options struct {
 	KCPTunnels       int
 	TCPMultipath     tunnel.TCPMultipathMode
 	Capture          CaptureMode
-	EngineMode       string // "native" (default) or "go"
+	EngineMode       string // pure-Go engine ("go")
 	GameNames        []string
 	GamePaths        []string
 	OnEngineStarting func()
@@ -83,26 +83,6 @@ type TunnelInfo struct {
 	CaptureGroup    string
 }
 
-// TunnelConfigParams holds inputs for constructing the QyProxy engine JSON config.
-type TunnelConfigParams struct {
-	NodeIP      string
-	NodePort    int
-	GroupID     int
-	Token       string
-	AccountName string
-	PlainPwd    string
-	ZoneID      int
-	ZoneFlag    string
-	TunName     string
-	GameID      int
-	AcctCustom  map[string]interface{}
-	KCP         bool
-	KCPMode      tunnel.KCPMode
-	KCPTunnels   int
-	TCPMultipath tunnel.TCPMultipathMode
-	MultiLinks   []map[string]interface{}
-}
-
 func resolveKCPConfig(mode tunnel.KCPMode, enabled bool, tunnels int, tcpMultipath tunnel.TCPMultipathMode) tunnel.KCPConfig {
 	resolved := mode
 	if strings.TrimSpace(string(resolved)) == "" {
@@ -132,81 +112,6 @@ func BuildBanner(info TunnelInfo) string {
 		return fmt.Sprintf("LagoFast Game %d: %s (%s)", info.GameID, target, info.NodeRTT.Round(time.Millisecond))
 	}
 	return fmt.Sprintf("LagoFast Game %d: %s", info.GameID, target)
-}
-
-// BuildTunnelConfig constructs the QyProxy JSON configuration payload.
-func BuildTunnelConfig(p TunnelConfigParams) map[string]interface{} {
-	groupIDStr := "320"
-	if p.GroupID > 0 {
-		groupIDStr = strconv.Itoa(p.GroupID)
-	}
-	zoneFlag := strings.TrimSpace(p.ZoneFlag)
-	if zoneFlag == "" {
-		zoneFlag = defaultFallbackZoneFlag
-	}
-	tunName := strings.TrimSpace(p.TunName)
-	if tunName == "" {
-		tunName = tunnel.DefaultTunName
-	}
-
-	gameConfig := tunnel.BuildGameConfigWithKCP(p.AcctCustom, resolveKCPConfig(p.KCPMode, p.KCP, p.KCPTunnels, p.TCPMultipath))
-	cfg := map[string]interface{}{
-		"server": map[string]interface{}{
-			"address": p.NodeIP,
-			"port":    p.NodePort,
-		},
-		"client": map[string]interface{}{
-			"protocol":    "UDP",
-			"group_id":    groupIDStr,
-			"login_token": p.Token,
-			"username":    p.AccountName,
-			"password":    p.PlainPwd,
-			"client_type": 20,
-			"eventId":     12345678,
-			"sn":          "c7a544b6-7917-488b-b892-06b297b1028b",
-			"mode":        1,
-			"serverid":    p.ZoneID,
-			"product_line": map[string]interface{}{
-				"type":    "lagofast-android",
-				"version": "2.2.0.0",
-			},
-			"select_zone_flag":   zoneFlag,
-			"sessionSize":        0,
-			"enableSpeedCounter": false,
-			"ping_full_link":     false,
-			"enableLwip":         true,
-			"network_way":        "WIFI",
-			"enableFineDivert":   false,
-			"tunId":              tunName,
-		},
-		"gameinfo": map[string]interface{}{
-			"game_id": p.GameID,
-		},
-		"divert": map[string]interface{}{
-			"confVersion": "1.0",
-			"apiVersion":  "1.0",
-			"dns": map[string]interface{}{
-				"defaultOutTag": "direct",
-				"servers": []map[string]interface{}{
-					{"outTag": "direct", "domains": []string{"*"}},
-				},
-			},
-			"routing": map[string]interface{}{
-				"defaultOutTag": zoneFlag,
-				"rules":         []interface{}{},
-			},
-		},
-		"customProfile": map[string]interface{}{
-			"qyproxy_config": map[string]interface{}{
-				"game_area": zoneFlag,
-			},
-			"qyproxy_game_config": gameConfig,
-		},
-	}
-	if len(p.MultiLinks) > 0 {
-		cfg["multiLink"] = p.MultiLinks
-	}
-	return cfg
 }
 
 // ActiveTunnel manages the lifecycle of a running LagoFast tunnel session.
